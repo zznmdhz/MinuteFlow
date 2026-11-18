@@ -8,9 +8,12 @@ final class DependencyContainer {
     let modelSettings: ModelSettingsStore
     let aiDiagnostics: AIConnectionDiagnostics
     let recordingDiagnostics: RecordingDiagnosticsService
+    let miniPush: MiniPushService
 
     private init() {
         let settings = ModelSettingsStore()
+        let push = MiniPushService()
+        miniPush = push
         let permissionManager = PermissionManager()
         modelSettings = settings
         aiDiagnostics = AIConnectionDiagnostics()
@@ -20,7 +23,9 @@ final class DependencyContainer {
             microphoneService: MicrophoneCaptureService(),
             repository: LocalMeetingRepository(),
             permissionManager: permissionManager,
-            modelSettings: settings
+            modelSettings: settings,
+            miniPush: push
         )
+        push.start()
     }
 }

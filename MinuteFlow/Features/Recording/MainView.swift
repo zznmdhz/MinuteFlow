@@ -1,6 +1,9 @@
 import AppKit
 import SwiftUI
 
+// Keep property-wrapper state on SDKs that also export a same-name State macro.
+private typealias RecordingViewState<Value> = SwiftUI.State<Value>
+
 struct MainView: View {
     @EnvironmentObject private var coordinator: RecordingCoordinator
 
@@ -28,9 +31,9 @@ struct MainView: View {
 private struct SidebarView: View {
     @EnvironmentObject private var coordinator: RecordingCoordinator
     @Environment(\.openSettings) private var openSettings
-    @State private var sessionPendingDeletion: MeetingSession?
-    @State private var sessionPendingRename: MeetingSession?
-    @State private var renameDraft = ""
+    @RecordingViewState private var sessionPendingDeletion: MeetingSession?
+    @RecordingViewState private var sessionPendingRename: MeetingSession?
+    @RecordingViewState private var renameDraft = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -222,7 +225,7 @@ private struct RecorderView: View {
     @EnvironmentObject private var coordinator: RecordingCoordinator
     @ObservedObject private var models = DependencyContainer.shared.modelSettings
     @FocusState private var meetingTitleIsFocused: Bool
-    @State private var isEditingMeetingTitle = false
+    @RecordingViewState private var isEditingMeetingTitle = false
 
     var body: some View {
         ScrollView {
@@ -247,14 +250,12 @@ private struct RecorderView: View {
                 TranscriptPanel()
                     .environmentObject(coordinator)
 
-                if coordinator.currentSession != nil,
-                   coordinator.transcriptSegments.contains(where: \.isFinal) {
+                if coordinator.formattedDocumentMarkdown != nil {
                     FormattedDocumentPanel()
                         .environmentObject(coordinator)
                 }
 
-                if coordinator.currentSession != nil,
-                   !coordinator.transcriptSegments.isEmpty || coordinator.summaryMarkdown != nil {
+                if coordinator.summaryMarkdown != nil {
                     SummaryPanel()
                         .environmentObject(coordinator)
                 }
@@ -434,6 +435,8 @@ private struct RecorderView: View {
 
     private var sourcePanel: some View {
         VStack(alignment: .leading, spacing: 16) {
+            Label(coordinator.audioModeLabel, systemImage: "doc.text")
+                .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Text("声音来源")
                     .font(.headline)
@@ -487,6 +490,15 @@ private struct RecordingFilesPanel: View {
                     .buttonStyle(.link)
             }
 
+            if !session.keepsAudio {
+                Text(session.audioCleanupMessage ?? "临时音频等待处理。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if session.audioCleanupState == .pending {
+                    HStack {
+                        Button("继续处理并清理") { Task { await coordinator.retryCurrentAudioProcessing() } }
+                    }.disabled(coordinator.status.isActive || coordinator.isPostTranscribing || coordinator.isAnalyzingSpeakers)
+                }
+            }
             if let silentSources = session.silentSources, !silentSources.isEmpty {
                 Label(
                     "\(silentSources.map(\.title).joined(separator: "、"))没有检测到有效声音",
@@ -521,7 +533,7 @@ private struct RecordingFilesPanel: View {
                 }
             }
 
-            DisclosureGroup("原始分轨") {
+            DisclosureGroup(session.keepsAudio ? "原始分轨" : "临时分轨") {
                 VStack(spacing: 10) {
                     if let url = session.systemAudioURL {
                         AudioFileRow(title: "系统声音", badge: "原始文件", badgeColor: .green, url: url) {
@@ -539,6 +551,7 @@ private struct RecordingFilesPanel: View {
         }
         .padding(20)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
+
     }
 }
 
@@ -585,9 +598,9 @@ private struct AudioFileRow: View {
 private struct TranscriptPanel: View {
     @EnvironmentObject private var coordinator: RecordingCoordinator
     @Environment(\.openSettings) private var openSettings
-    @State private var viewMode: TranscriptViewMode = .edited
-    @State private var speakerPendingRename: String?
-    @State private var speakerNameDraft = ""
+    @RecordingViewState private var viewMode: TranscriptViewMode = .edited
+    @RecordingViewState private var speakerPendingRename: String?
+    @RecordingViewState private var speakerNameDraft = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -856,7 +869,6 @@ private enum TranscriptViewMode: String, CaseIterable, Identifiable {
 
 private struct FormattedDocumentPanel: View {
     @EnvironmentObject private var coordinator: RecordingCoordinator
-    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -873,22 +885,7 @@ private struct FormattedDocumentPanel: View {
                     .controlSize(.small)
                 }
 
-                if coordinator.isGeneratingDocument {
-                    ProgressView().controlSize(.small)
-                    Text("正在整理…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Button(
-                        coordinator.formattedDocumentMarkdown == nil ? "生成排版文稿" : "重新生成",
-                        systemImage: "wand.and.stars"
-                    ) {
-                        Task { await coordinator.generateFormattedDocument() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(coordinator.status.isActive)
-                }
+
             }
 
             if let document = coordinator.formattedDocumentMarkdown {
@@ -897,21 +894,10 @@ private struct FormattedDocumentPanel: View {
                     .textSelection(.enabled)
                     .lineLimit(18)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text("完整内容已保存为 Markdown 文档，可在 Finder 中使用任意文档编辑器打开。")
+                Text("历史文稿 · 仅供查看")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if coordinator.modelSettings.summaryIsConfigured {
-                Text("使用当前配置的同一个总结模型，把逐字稿去除口头重复、合并自然段并按主题生成 Markdown 文档；它保留原意，不等同于会议摘要。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            } else {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text("AI 排版文稿使用同一个总结模型，不需要再配置一套模型。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Button("打开 AI 服务设置") { openSettings() }
-                        .buttonStyle(.link)
-                }
+
             }
         }
         .padding(20)
@@ -921,7 +907,6 @@ private struct FormattedDocumentPanel: View {
 
 private struct SummaryPanel: View {
     @EnvironmentObject private var coordinator: RecordingCoordinator
-    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -936,20 +921,7 @@ private struct SummaryPanel: View {
                     .buttonStyle(.link)
                     .controlSize(.small)
                 }
-                if coordinator.isGeneratingSummary {
-                    ProgressView().controlSize(.small)
-                    Text("正在生成…").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Button(coordinator.summaryMarkdown == nil ? "生成纪要" : "重新生成") {
-                        Task { await coordinator.generateSummary() }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(
-                        coordinator.status.isActive
-                            || !coordinator.transcriptSegments.contains(where: \.isFinal)
-                    )
-                }
+
             }
 
             if let summary = coordinator.summaryMarkdown {
@@ -957,16 +929,7 @@ private struct SummaryPanel: View {
                     .font(.system(size: 13.5))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            } else if !coordinator.modelSettings.summaryIsConfigured {
-                VStack(spacing: 8) {
-                    Text("在同一个 AI 服务连接中配置总结模型后，可根据逐字稿生成结构化会议纪要。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    Button("打开 AI 服务设置") { openSettings() }
-                        .buttonStyle(.link)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 16)
+
             }
         }
         .padding(20)
@@ -976,7 +939,7 @@ private struct SummaryPanel: View {
 
 private struct RecordingStatusHalo: View {
     let status: RecordingStatus
-    @State private var pulsing = false
+    @RecordingViewState private var pulsing = false
 
     var body: some View {
         ZStack {

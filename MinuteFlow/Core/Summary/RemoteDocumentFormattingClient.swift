@@ -79,7 +79,8 @@ struct RemoteDocumentFormattingClient: DocumentFormattingClient, Sendable {
                 .init(role: "user", content: content)
             ],
             temperature: 0.15,
-            stream: false
+            stream: false,
+            thinking: MiMoThinkingConfiguration.disabledFor(endpoint: configuration.endpoint)
         )
         var request = URLRequest(url: configuration.endpoint, timeoutInterval: 240)
         request.httpMethod = "POST"
@@ -149,6 +150,7 @@ private struct DocumentChatRequest: Encodable {
     let messages: [Message]
     let temperature: Double
     let stream: Bool
+    let thinking: MiMoThinkingConfiguration?
 
     struct Message: Encodable {
         let role: String

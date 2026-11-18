@@ -30,6 +30,15 @@ struct RegressionChecks {
 
         let root = FileManager.default.temporaryDirectory.appending(path: "MinuteFlowRegression-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
+        let localSecrets = root.appending(path: "local-credentials")
+        let storedBackend = try CredentialStore.write("local-only-test-value", key: "test", fallbackDirectory: localSecrets)
+        check(storedBackend == .protectedFile, "saving Token uses encrypted file without a Keychain operation")
+        check(try CredentialStore.read(key: "test", fallbackDirectory: localSecrets).value == "local-only-test-value", "local Token is read back without Keychain")
+        let secretFile = localSecrets.appending(path: "test.credential")
+        check(try !String(contentsOf: secretFile, encoding: .utf8).contains("local-only-test-value"), "local Token file contains no plaintext secret")
+        check((try FileManager.default.attributesOfItem(atPath: secretFile.path)[.posixPermissions] as? NSNumber)?.intValue == 0o600, "local Token file is readable only by owner")
+        _ = try CredentialStore.write("", key: "test", fallbackDirectory: localSecrets)
+        check(try CredentialStore.read(key: "test", fallbackDirectory: localSecrets).value.isEmpty, "deleting Token cannot fall back to an old Keychain value")
         let importedRoot = root.appending(path: "imported")
         let importedDirectory = importedRoot.appending(path: "双平台导入验证")
         try FileManager.default.createDirectory(at: importedDirectory, withIntermediateDirectories: true)
@@ -103,8 +112,17 @@ struct RegressionChecks {
         check(overlapping.count == 2, "different audio sources never merge into one source label")
 
         let defaults = UserDefaults(suiteName: "MinuteFlowRegression-\(UUID())")!
+        defaults.set("https://token-plan-cn.xiaomimimo.com/v1", forKey: "models.connection.baseURL")
+        defaults.set("mimo-v2.5", forKey: "models.summary.unifiedModel")
         let settings = ModelSettingsStore(defaults: defaults, credentialStore: CredentialStoreAdapter(
             read: { _ in StoredCredentialResult(value: "", backend: nil) }, write: { _, _, _ in nil }))
+        check(settings.summaryModel == "mimo-v2.6-flash", "retired Token Plan text model migrates on launch")
+        check(defaults.string(forKey: "models.summary.unifiedModel") == "mimo-v2.6-flash", "text model migration persists across launches")
+        check(ModelSettingsStore.currentSummaryModel("mimo-v2.5-pro", baseURL: "https://token-plan-sgp.xiaomimimo.com/v1") == "mimo-v2.6-pro", "Pro migration preserves model tier")
+        check(ModelSettingsStore.currentSummaryModel("mimo-v2.5", baseURL: "https://models.example.com/v1") == "mimo-v2.5", "custom provider model names are preserved")
+        check(ModelSettingsStore.currentSummaryModel("mimo-v2.5-asr", baseURL: "https://token-plan-cn.xiaomimimo.com/v1") == "mimo-v2.5-asr", "working ASR model is preserved")
+        check(MiMoThinkingConfiguration.disabledFor(endpoint: URL(string: "https://token-plan-cn.xiaomimimo.com/v1/chat/completions")!)?.type == "disabled", "MiMo text tasks opt out of default deep thinking")
+        check(MiMoThinkingConfiguration.disabledFor(endpoint: URL(string: "https://models.example.com/v1/chat/completions")!) == nil, "custom providers receive no MiMo-only thinking option")
         settings.asrEnabled = false
         settings.summaryEnabled = false
         let system = TestCapture()
@@ -177,9 +195,44 @@ struct RegressionChecks {
               "quit flush persists debounced transcript edit")
         check(repository.sessionDirectory(for: session.id).lastPathComponent == "退出保存测试",
               "quit flush persists pending meeting rename")
+        var failedSession = session
+        failedSession.titleGenerationError = "Unsupported model"
+        failedSession.summaryGenerationError = "总结服务暂时不可用"
+        try repository.save(failedSession)
+        let reopened = try repository.loadRecentSessions().first { $0.id == session.id }!
+        coordinator.selectSession(reopened)
+        check(coordinator.userMessage?.contains("Unsupported model") == true, "automatic title failure remains visible after reopening")
+        check(coordinator.userMessage?.contains("总结服务暂时不可用") == true, "summary failure remains visible after reopening")
+        let summarySettings = ModelSettingsStore(defaults: defaults, credentialStore: CredentialStoreAdapter(
+            read: { _ in StoredCredentialResult(value: "fake-repair-token", backend: .protectedFile) }, write: { _, _, _ in nil }))
+        summarySettings.summaryEnabled = true
+        let failingSummary = RecordingCoordinator(systemAudioService: TestCapture(), microphoneService: TestCapture(),
+            repository: repository, permissionManager: TestPermissions(), modelSettings: summarySettings,
+            summaryClient: RepairSummaryClient(shouldFail: true), locationProvider: TestLocation())
+        failingSummary.selectSession(reopened)
+        await failingSummary.generateSummary()
+        let persistedFailure = try repository.loadRecentSessions().first { $0.id == session.id }!
+        check(persistedFailure.summaryGenerationError?.contains("Unsupported model") == true, "failed summary stores actionable server error")
+        check(persistedFailure.summaryGenerationError?.contains("fake-repair-token") == false, "stored AI error redacts credential")
+        let retrySummary = RecordingCoordinator(systemAudioService: TestCapture(), microphoneService: TestCapture(),
+            repository: repository, permissionManager: TestPermissions(), modelSettings: summarySettings,
+            summaryClient: RepairSummaryClient(shouldFail: false), locationProvider: TestLocation())
+        retrySummary.selectSession(persistedFailure)
+        await retrySummary.generateSummary()
+        let repaired = try repository.loadRecentSessions().first { $0.id == session.id }!
+        check(repaired.summaryGenerationError == nil, "successful summary retry clears stored failure")
+        check(retrySummary.userMessage?.contains("Unsupported model") == true, "summary success preserves separate title warning")
         withExtendedLifetime(observation) {}
         checks += try await IncrementalTranscriptionChecks.run()
         print("\(checks) regression checks passed; no real audio, credentials, or cloud APIs used.")
+    }
+}
+
+private struct RepairSummaryClient: SummaryClient {
+    let shouldFail: Bool
+    func summarize(title: String, segments: [TranscriptSegment], configuration: SummaryConfiguration) async throws -> String {
+        if shouldFail { throw RemoteModelError.server(status: 400, message: "fake-repair-token Unsupported model") }
+        return "# 重新生成的会议纪要"
     }
 }
 

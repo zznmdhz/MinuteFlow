@@ -107,7 +107,7 @@ final class ModelSettingsStoreTests: XCTestCase {
         XCTAssertEqual(reopened.activeAPIKey, "")
     }
 
-    func testKeychainFailureNeverSilentlyFallsBackToAFile() {
+    func testStorageFailureDoesNotActivateAnUnsavedToken() {
         let suiteName = "MinuteFlowExplicitFallbackTests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -128,8 +128,8 @@ final class ModelSettingsStoreTests: XCTestCase {
         settings.apiKey = "explicit-fallback-token"
 
         settings.retrySavingCredential()
-        if case .fallbackAvailable = settings.credentialPersistenceState {} else {
-            XCTFail("Keychain failure must require explicit fallback consent")
+        if case .failure = settings.credentialPersistenceState {} else {
+            XCTFail("Storage failure must remain visible without activating the token")
         }
         XCTAssertEqual(box.read().value, "")
         XCTAssertEqual(settings.activeAPIKey, "")

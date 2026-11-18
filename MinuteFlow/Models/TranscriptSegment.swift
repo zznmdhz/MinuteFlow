@@ -69,6 +69,7 @@ struct TranscriptSegment: Codable, Identifiable, Equatable, Sendable {
     /// Stable local label such as "speaker-1". Display names are stored on the
     /// meeting so users can rename speakers without rewriting transcript text.
     var speakerID: String?
+    var markdownSpeakerLabel: String? = nil
 
     init(
         id: UUID = UUID(),

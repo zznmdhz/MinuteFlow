@@ -37,20 +37,171 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
     private let maximumPendingUploads = 8
     private let finishTimeout: Duration
     private let pendingDirectory: URL
+    private let chunkDirectory: URL
     private var currentGeneration: UUID?
     private var finalizedGroupIDs: Set<UUID> = []
+    private let queueKey = DispatchSpecificKey<UInt8>()
+    private var accountingSessionID: UUID?
+    private var startedAtZero = false
+    private var unresolvedEvidence = false
+    private var finishCompleted = false
+    private var requiredFinalJobIDs: Set<UUID> = []
+    private var successfulFinalJobIDs: Set<UUID> = []
+
+    struct CompletionInfo: Sendable {
+        let sessionID: UUID?
+        let requiredFinalJobs: Int
+        let successfulFinalJobs: Int
+        let hasUnresolvedFinalAudio: Bool
+        let hasInFlightUploads: Bool
+        let completionIsSafeToDiscardAudio: Bool
+    }
+
+    /// ASR-only evidence, NOT permission to delete a meeting's audio. The caller
+    /// must also verify no disabled/unobserved ASR intervals or capture gaps,
+    /// successful diarization, and durable text/metadata saves for this session.
+    /// Neither returned text nor its latest timestamp proves full coverage.
+    /// A same-session reconfiguration never clears unresolved evidence; only a
+    /// genuinely new session resets accounting. Offline replacement is a
+    /// separate parent-owned proof and does not retroactively change this one.
+    var completionInfo: CompletionInfo {
+        withQueueState {
+            let unresolved = unresolvedEvidence || !startedAtZero
+                || !requiredFinalJobIDs.isSubset(of: successfulFinalJobIDs)
+                || accumulators.values.contains { $0.hasSpeech && $0.activeDuration > 0 }
+            let inFlight = !activeUploads.isEmpty || !pendingUploads.isEmpty
+            return CompletionInfo(
+                sessionID: accountingSessionID,
+                requiredFinalJobs: requiredFinalJobIDs.count,
+                successfulFinalJobs: successfulFinalJobIDs.count,
+                hasUnresolvedFinalAudio: unresolved,
+                hasInFlightUploads: inFlight,
+                completionIsSafeToDiscardAudio: accountingSessionID != nil
+                    && finishCompleted && !running && !unresolved && !inFlight
+                    && recognitionGroups.isEmpty
+            )
+        }
+    }
+
+    var hasUnresolvedFinalAudio: Bool { completionInfo.hasUnresolvedFinalAudio }
+    var hasInFlightUploads: Bool { completionInfo.hasInFlightUploads }
+    var completionIsSafeToDiscardAudio: Bool { completionInfo.completionIsSafeToDiscardAudio }
+
+    /// Includes cancellation callbacks: a cancelled final job can still move a
+    /// WAV into PendingTranscriptions until its callback has finished.
+    var hasInFlightFinalAudio: Bool {
+        withQueueState {
+            pendingUploads.contains { $0.kind == .final }
+                || activeUploadKinds.values.contains(.final)
+        }
+    }
+
+    struct PendingAudioFragment: Sendable {
+        let manifestURL: URL
+        let audioURL: URL
+    }
+
+    /// Nonrecursive, manifest-bound discovery. Unpaired, malformed, symlinked,
+    /// hard-linked, unknown-version, or non-WAV entries are left untouched.
+    func pendingAudioFragments(sessionID: UUID) throws -> [PendingAudioFragment] {
+        try withQueueState { try matchedPendingAudio(sessionID: sessionID) }
+    }
+
+    /// Caller MUST independently verify full offline processing + saved text
+    /// and diarization, or obtain an explicit user discard. This removes only
+    /// pending copies; it neither proves coverage nor clears failure accounting.
+    /// It throws until recording and all final upload/cancellation callbacks
+    /// have stopped, so a late callback cannot recreate deleted fragments.
+    func removePendingAudio(sessionID: UUID) throws {
+        try withQueueState {
+            guard !running, accumulators.isEmpty, !hasInFlightFinalAudio else {
+                throw PendingFragmentCleanupError.uploadsStillInFlight
+            }
+            for fragment in try matchedPendingAudio(sessionID: sessionID) {
+                // Revalidate each pair immediately before its two exact deletes.
+                guard try matchingPendingAudio(manifestURL: fragment.manifestURL,
+                                               sessionID: sessionID) != nil else { continue }
+                try FileManager.default.removeItem(at: fragment.audioURL)
+                try FileManager.default.removeItem(at: fragment.manifestURL)
+            }
+        }
+    }
+
+    private func matchedPendingAudio(sessionID: UUID) throws -> [PendingAudioFragment] {
+        guard FileManager.default.fileExists(atPath: pendingDirectory.path) else { return [] }
+        try Self.validatePendingDirectory(pendingDirectory)
+        return try FileManager.default.contentsOfDirectory(at: pendingDirectory,
+            includingPropertiesForKeys: nil).compactMap {
+                try matchingPendingAudio(manifestURL: $0, sessionID: sessionID)
+            }.sorted { $0.manifestURL.lastPathComponent < $1.manifestURL.lastPathComponent }
+    }
+
+    private func matchingPendingAudio(manifestURL: URL, sessionID: UUID) throws -> PendingAudioFragment? {
+        guard manifestURL.pathExtension == "json",
+              manifestURL.deletingLastPathComponent().standardizedFileURL == pendingDirectory.standardizedFileURL,
+              let fileID = UUID(uuidString: manifestURL.deletingPathExtension().lastPathComponent),
+              fileID.uuidString.caseInsensitiveCompare(manifestURL.deletingPathExtension().lastPathComponent) == .orderedSame,
+              try Self.isRegularUnlinkedFile(manifestURL) else { return nil }
+        let attributes = try FileManager.default.attributesOfItem(atPath: manifestURL.path)
+        guard let size = attributes[.size] as? NSNumber, size.intValue <= 65_536,
+              let manifest = try? JSONDecoder().decode(PendingTranscriptionManifest.self,
+                                                       from: Data(contentsOf: manifestURL)),
+              manifest.version == 1, manifest.sessionID == sessionID,
+              TranscriptSource(rawValue: manifest.source) != nil,
+              manifest.startTime.isFinite, manifest.startTime >= 0,
+              manifest.duration.isFinite, manifest.duration > 0 else { return nil }
+        let audioURL = manifestURL.deletingPathExtension().appendingPathExtension("wav")
+        guard try Self.isRegularUnlinkedFile(audioURL) else { return nil }
+        let file = try FileHandle(forReadingFrom: audioURL)
+        defer { try? file.close() }
+        let header = try file.read(upToCount: 12) ?? Data()
+        guard header.count == 12, header.prefix(4) == Data("RIFF".utf8),
+              header.suffix(4) == Data("WAVE".utf8) else { return nil }
+        return PendingAudioFragment(manifestURL: manifestURL, audioURL: audioURL)
+    }
+
+    private static func validatePendingDirectory(_ directory: URL) throws {
+        let normalized = directory.standardizedFileURL
+        guard directory.isFileURL,
+              normalized == normalized.resolvingSymlinksInPath(),
+              try FileManager.default.attributesOfItem(atPath: normalized.path)[.type] as? FileAttributeType == .typeDirectory else {
+            throw PendingFragmentCleanupError.unsafePath
+        }
+    }
+
+    private static func isRegularUnlinkedFile(_ url: URL) throws -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes[.type] as? FileAttributeType == .typeRegular
+            && (attributes[.referenceCount] as? NSNumber)?.intValue == 1
+    }
+
+    enum PendingFragmentCleanupError: Error {
+        case uploadsStillInFlight
+        case unsafePath
+    }
+
+    // Callbacks run on the state queue too: synchronous public reads from a
+    // callback must not deadlock by synchronously entering the same queue.
+    private func withQueueState<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: queueKey) != nil { return try body() }
+        return try queue.sync(execute: body)
+    }
 
     init(
         client: any ASRClient = RemoteASRClient(),
         finishTimeout: Duration = .seconds(15),
-        pendingDirectory: URL? = nil
+        pendingDirectory: URL? = nil,
+        chunkDirectory: URL? = nil
     ) {
         self.client = client
         self.finishTimeout = finishTimeout
+        self.chunkDirectory = chunkDirectory ?? Self.temporaryDirectory()
         self.pendingDirectory = pendingDirectory ?? FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
         ).first!.appending(path: "MinuteFlow/PendingTranscriptions", directoryHint: .isDirectory)
+        queue.setSpecific(key: queueKey, value: 1)
     }
 
     func start(
@@ -60,31 +211,54 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
         maximumChunkDuration: TimeInterval,
         timelineOffset: TimeInterval = 0
     ) throws {
-        let directory = Self.temporaryDirectory()
+        let directory = chunkDirectory
         try queue.sync {
-            guard activeUploads.isEmpty, pendingUploads.isEmpty else {
+            guard !running, activeUploads.isEmpty, pendingUploads.isEmpty else {
                 throw ASRQueueError.previousCleanupPending
+            }
+            let newSession = accountingSessionID != sessionID
+            if newSession {
+                accountingSessionID = sessionID
+                startedAtZero = timelineOffset == 0
+                unresolvedEvidence = false
+                requiredFinalJobIDs = []
+                successfulFinalJobIDs = []
+                resultsLock.withLock { completedSegments = [] }
+            } else {
+                // A second start is not a new recording. We cannot certify the
+                // interval between the old and new runtime configurations.
+                unresolvedEvidence = true
+            }
+            finishCompleted = false
+            if sources.isEmpty || !timelineOffset.isFinite || timelineOffset < 0 {
+                unresolvedEvidence = true
             }
             self.configuration = configuration
             self.maximumChunkDuration = min(max(maximumChunkDuration, 10), 30)
             accumulators = [:]
-            resultsLock.withLock { completedSegments = [] }
             recognitionGroups = [:]
             finalizedGroupIDs = []
             displayedPreviewEnds = [:]
             pendingUploads = []
             currentGeneration = UUID()
-            for source in sources {
-                accumulators[source] = try ChunkAccumulator(
-                    sessionID: sessionID,
-                    source: source,
-                    directory: directory,
-                    timelineOffset: max(0, timelineOffset)
-                )
+            do {
+                for source in sources {
+                    accumulators[source] = try ChunkAccumulator(
+                        sessionID: sessionID,
+                        source: source,
+                        directory: directory,
+                        timelineOffset: timelineOffset.isFinite ? max(0, timelineOffset) : 0
+                    )
+                }
+            } catch {
+                unresolvedEvidence = true
+                accumulators.values.forEach { $0.removeUnusedWriters() }
+                accumulators.removeAll()
+                throw error
             }
             running = true
         }
-        if timelineOffset > 0 {
+        if timelineOffset.isFinite && timelineOffset > 0 {
             onStatus?("已从 \(Int(timelineOffset)) 秒热启动转写 · 停顿后定稿")
         } else {
             onStatus?("智能分段已启动 · 停顿后定稿")
@@ -95,6 +269,8 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
     /// credential can take effect without stopping the recording.
     func abortForReconfiguration() {
         queue.sync {
+            if accountingSessionID != nil { unresolvedEvidence = true }
+            finishCompleted = false
             running = false
             currentGeneration = nil
             cancelOutstandingPreviews()
@@ -107,11 +283,11 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
             }
             pendingUploads.removeAll()
             activeUploads.values.forEach { $0.cancel() }
-            activeUploads.removeAll()
-            activeUploadKinds.removeAll()
-            activePreviewSources.removeAll()
+            // Keep task identities until their completion callbacks have moved
+            // any failed WAVs. Cleanup/start cannot race a late file move.
             for accumulator in accumulators.values {
-                accumulator.removeUnusedWriters()
+                preserveUnsubmittedAudio(accumulator, reason: "模型配置已更新，未提交音频需事后补齐")
+                accumulator.removeUnusedWriters(preserveAudio: accumulator.writer.duration > 0)
             }
             accumulators.removeAll()
             recognitionGroups.removeAll()
@@ -121,7 +297,11 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
 
     func append(_ packet: CapturedAudioBuffer) {
         queue.async { [weak self] in
-            guard let self, self.running, let accumulator = self.accumulators[packet.source] else { return }
+            guard let self, self.running else { return }
+            guard let accumulator = self.accumulators[packet.source] else {
+                self.unresolvedEvidence = true
+                return
+            }
             do {
                 try accumulator.append(packet.buffer)
                 let inputDuration = packet.buffer.format.sampleRate > 0
@@ -149,9 +329,13 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
                     try self.discardSilentChunk(accumulator)
                 } else if accumulator.hasSpeech,
                           accumulator.activeDuration >= max(self.previewDelay, accumulator.nextPreviewAt) {
-                    try self.submitPreview(accumulator)
+                    // Preview failures do not imply loss of final audio.
+                    do { try self.submitPreview(accumulator) }
+                    catch { self.onError?(error) }
                 }
             } catch {
+                self.unresolvedEvidence = true
+                accumulator.needsRecovery = true
                 self.onError?(error)
             }
         }
@@ -167,10 +351,16 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
         queue.sync {
             guard running else { return }
             for (source, accumulator) in accumulators where sources?.contains(source) ?? true {
-                if accumulator.hasSpeech, accumulator.activeDuration > 0.25 {
-                    try? flush(accumulator, boundaryReason: reason, isTerminal: true)
-                } else if accumulator.writer.duration > 0 {
-                    try? discardSilentChunk(accumulator)
+                do {
+                    if accumulator.hasSpeech, accumulator.activeDuration > 0 {
+                        try flush(accumulator, boundaryReason: reason, isTerminal: true)
+                    } else if accumulator.writer.duration > 0 {
+                        try discardSilentChunk(accumulator)
+                    }
+                } catch {
+                    unresolvedEvidence = true
+                    accumulator.needsRecovery = true
+                    onError?(error)
                 }
             }
         }
@@ -178,16 +368,25 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
 
     func finish() async -> [TranscriptSegment] {
         queue.sync {
+            finishCompleted = false
             running = false
             cancelOutstandingPreviews()
             for accumulator in accumulators.values {
-                if accumulator.hasSpeech, accumulator.activeDuration > 0.25 {
-                    try? flush(accumulator, boundaryReason: .recordingStopped, isTerminal: true)
+                if accumulator.hasSpeech, accumulator.activeDuration > 0 {
+                    do {
+                        try flush(accumulator, boundaryReason: .recordingStopped, isTerminal: true)
+                    } catch {
+                        unresolvedEvidence = true
+                        preserveUnsubmittedAudio(accumulator, reason: error.localizedDescription)
+                        onError?(error)
+                    }
+                } else if accumulator.needsRecovery {
+                    preserveUnsubmittedAudio(accumulator, reason: "音频写入或轮换失败，需事后补齐")
                 } else {
                     accumulator.writer.close()
                     try? FileManager.default.removeItem(at: accumulator.writer.url)
                 }
-                accumulator.removeUnusedWriters()
+                accumulator.removeUnusedWriters(preserveAudio: accumulator.hasSpeech || accumulator.needsRecovery)
             }
             accumulators.removeAll()
         }
@@ -195,14 +394,18 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: finishTimeout)
         while queue.sync(execute: { !pendingUploads.isEmpty || !activeUploads.isEmpty }) {
-            if clock.now >= deadline {
-                queue.sync { cancelOutstandingUploads(reason: "停止录音时达到 15 秒收尾上限") }
+            if Task.isCancelled || clock.now >= deadline {
+                queue.sync {
+                    finishCompleted = true
+                    cancelOutstandingUploads(reason: "停止录音时转写取消或达到收尾上限")
+                }
                 onStatus?("录音已保存；未完成的转写片段已留在本机待处理目录")
                 return resultsLock.withLock { completedSegments.sorted { $0.startTime < $1.startTime } }
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        onStatus?("转写完成")
+        queue.sync { finishCompleted = true }
+        onStatus?(completionIsSafeToDiscardAudio ? "转写完成" : "转写尚有未完成音频；请保留录音并使用事后转写补齐")
         return resultsLock.withLock { completedSegments.sorted { $0.startTime < $1.startTime } }
     }
 
@@ -249,19 +452,32 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
         boundaryReason: TranscriptBoundaryReason,
         isTerminal: Bool
     ) throws {
-        guard let configuration else { return }
+        guard let configuration else { throw RemoteModelError.invalidResponse }
         let oldWriter = accumulator.writer
         let duration = oldWriter.duration
         let startTime = accumulator.writerStartTime
         let groupID = accumulator.utteranceGroupID
         let sequence = accumulator.sequence
         let jobOverlapBefore = accumulator.overlapBefore
-        oldWriter.close()
-        accumulator.discardPreviewWriter()
         let endTime = startTime + duration
 
-        let nextWriter = try WAVChunkWriter(directory: Self.temporaryDirectory())
-        let nextPreviewWriter = try WAVChunkWriter(directory: Self.temporaryDirectory(), retainSnapshot: true)
+        let nextWriter = try WAVChunkWriter(directory: chunkDirectory)
+        var advanced = false
+        defer {
+            if !advanced {
+                nextWriter.close()
+                try? FileManager.default.removeItem(at: nextWriter.url)
+            }
+        }
+        let nextPreviewWriter = try WAVChunkWriter(directory: chunkDirectory, retainSnapshot: true)
+        defer {
+            if !advanced {
+                nextPreviewWriter.close()
+                try? FileManager.default.removeItem(at: nextPreviewWriter.url)
+            }
+        }
+        oldWriter.close()
+        accumulator.discardPreviewWriter()
         var overlapBefore: TimeInterval = 0
         if !isTerminal,
            let overlapBuffer = try WAVChunkWriter.readTail(from: oldWriter.url, duration: continuationOverlap) {
@@ -276,6 +492,7 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
             overlapDuration: overlapBefore,
             nextPreviewWriter: nextPreviewWriter
         )
+        advanced = true
 
         onStatus?("正在识别 \(Int(startTime))–\(Int(startTime + duration)) 秒…")
         let job = UploadJob(
@@ -294,6 +511,7 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
             isTerminal: isTerminal,
             kind: .final
         )
+        requiredFinalJobIDs.insert(job.id)
         var group = recognitionGroups[groupID] ?? RecognitionGroupState(source: accumulator.source)
         group.enqueuedSequences.insert(sequence)
         if isTerminal { group.terminalSequence = sequence }
@@ -315,11 +533,19 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
     private func discardSilentChunk(_ accumulator: ChunkAccumulator) throws {
         let duration = accumulator.writer.duration
         let oldURL = accumulator.writer.url
+        let nextWriter = try WAVChunkWriter(directory: chunkDirectory)
+        var advanced = false
+        defer {
+            if !advanced {
+                nextWriter.close()
+                try? FileManager.default.removeItem(at: nextWriter.url)
+            }
+        }
+        let nextPreviewWriter = try WAVChunkWriter(directory: chunkDirectory, retainSnapshot: true)
         accumulator.writer.close()
-        try? FileManager.default.removeItem(at: oldURL)
-        let nextWriter = try WAVChunkWriter(directory: Self.temporaryDirectory())
-        let nextPreviewWriter = try WAVChunkWriter(directory: Self.temporaryDirectory(), retainSnapshot: true)
         accumulator.discardAndAdvance(to: nextWriter, previewWriter: nextPreviewWriter, duration: duration)
+        advanced = true
+        try? FileManager.default.removeItem(at: oldURL)
     }
 
     private func pumpUploads() {
@@ -384,6 +610,10 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
             pumpUploads()
             return
         }
+        let result = result.flatMap { text -> Result<String, Error> in
+            text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? .failure(RemoteModelError.invalidResponse) : .success(text)
+        }
         switch result {
         case .success(let text):
             try? FileManager.default.removeItem(at: job.url)
@@ -439,6 +669,12 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
     }
 
     private func markJobComplete(_ job: UploadJob, result: Result<String, Error>) {
+        if job.kind == .final, job.sessionID == accountingSessionID {
+            switch result {
+            case .success: successfulFinalJobIDs.insert(job.id)
+            case .failure: unresolvedEvidence = true
+            }
+        }
         guard var group = recognitionGroups[job.utteranceGroupID] else { return }
         switch result {
         case .success(let rawText):
@@ -505,15 +741,24 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
     }
 
     private func preserveFailedChunk(_ job: UploadJob, reason: String) {
+        guard job.kind == .final else {
+            try? FileManager.default.removeItem(at: job.url)
+            return
+        }
+        if job.sessionID == accountingSessionID {
+            requiredFinalJobIDs.insert(job.id)
+            unresolvedEvidence = true
+        }
         let directory = pendingDirectory
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Self.validatePendingDirectory(directory)
             let destination = directory.appending(path: job.url.lastPathComponent)
-            if FileManager.default.fileExists(atPath: destination.path) {
-                try FileManager.default.removeItem(at: destination)
-            }
             if FileManager.default.fileExists(atPath: job.url.path) {
                 try FileManager.default.moveItem(at: job.url, to: destination)
+            }
+            guard try Self.isRegularUnlinkedFile(destination) else {
+                throw PendingFragmentCleanupError.unsafePath
             }
             let manifest = PendingTranscriptionManifest(
                 version: 1,
@@ -536,7 +781,25 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
         }
     }
 
+    private func preserveUnsubmittedAudio(_ accumulator: ChunkAccumulator, reason: String) {
+        guard accumulator.writer.duration > 0, let configuration else { return }
+        accumulator.writer.close()
+        preserveFailedChunk(UploadJob(
+            id: UUID(), sessionID: accumulator.sessionID,
+            generation: currentGeneration ?? UUID(), url: accumulator.writer.url,
+            duration: accumulator.writer.duration, startTime: accumulator.writerStartTime,
+            source: accumulator.source, configuration: configuration,
+            utteranceGroupID: accumulator.utteranceGroupID, sequence: accumulator.sequence,
+            boundaryReason: .sourceInterrupted, overlapBefore: accumulator.overlapBefore,
+            isTerminal: true, kind: .final
+        ), reason: reason)
+    }
+
     private func cancelOutstandingUploads(reason: String) {
+        if pendingUploads.contains(where: { $0.kind == .final })
+            || activeUploadKinds.values.contains(.final) {
+            unresolvedEvidence = true
+        }
         let queued = pendingUploads
         pendingUploads.removeAll()
         queued.forEach { preserveFailedChunk($0, reason: reason) }
@@ -629,6 +892,7 @@ private final class ChunkAccumulator: @unchecked Sendable {
     var writerStartTime: TimeInterval = 0
     var groupStartTime: TimeInterval = 0
     var hasSpeech = false
+    var needsRecovery = false
     var trailingSilence: TimeInterval = 0
     var speechStartedAtWriterDuration: TimeInterval?
     var voiceActivity = AdaptiveVoiceActivityDetector()
@@ -662,7 +926,9 @@ private final class ChunkAccumulator: @unchecked Sendable {
 
     func append(_ buffer: AVAudioPCMBuffer) throws {
         try writer.append(buffer)
-        try previewWriter?.append(buffer)
+        // Redundant preview failure cannot invalidate the final writer or VAD.
+        do { try previewWriter?.append(buffer) }
+        catch { discardPreviewWriter() }
     }
 
     func takePreviewWriter() throws -> WAVChunkWriter? {
@@ -733,9 +999,9 @@ private final class ChunkAccumulator: @unchecked Sendable {
         nextPreviewAt = 1.2
     }
 
-    func removeUnusedWriters() {
+    func removeUnusedWriters(preserveAudio: Bool = false) {
         writer.close()
-        try? FileManager.default.removeItem(at: writer.url)
+        if !preserveAudio { try? FileManager.default.removeItem(at: writer.url) }
         discardPreviewWriter()
     }
 }

@@ -3,7 +3,7 @@ import XCTest
 @testable import MinuteFlow
 
 final class CredentialStoreTests: XCTestCase {
-    func testCredentialPersistsAndCanBeUpdatedWhenKeychainIsUnavailable() throws {
+    func testCredentialAlwaysUsesLocalEncryptedStorage() throws {
         let service = "com.minuteflow.tests.\(UUID().uuidString)"
         let account = "token"
         let directory = FileManager.default.temporaryDirectory
@@ -25,7 +25,7 @@ final class CredentialStoreTests: XCTestCase {
             fallbackDirectory: directory,
             allowProtectedFileFallback: true
         )
-        XCTAssertNotNil(firstBackend)
+        XCTAssertEqual(firstBackend, .protectedFile)
         if firstBackend == .protectedFile {
             let directoryPermissions = try XCTUnwrap(
                 FileManager.default.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber

@@ -17,6 +17,11 @@ public sealed class SettingsStore
         var file = Path.Combine(root, "settings.json");
         try { Configuration = File.Exists(file) ? JsonSerializer.Deserialize<ModelConfiguration>(File.ReadAllText(file), MeetingRepository.Json) ?? new() : new(); }
         catch (Exception e) when (e is JsonException or IOException) { Configuration = new(); CredentialError = "设置文件无法读取，请重新保存设置。"; }
+        if (Configuration.MigrateRetiredTextModel())
+        {
+            try { MeetingRepository.WriteIfChanged(file, JsonSerializer.Serialize(Configuration, MeetingRepository.Json)); }
+            catch (IOException) { CredentialError = "文本模型已切换到可用版本，但设置文件暂时无法更新。"; }
+        }
         try { if (File.Exists(TokenFile)) Configuration.Token = Encoding.UTF8.GetString(WindowsCredentialProtection.Unprotect(File.ReadAllBytes(TokenFile))); }
         catch { CredentialError = "无法解密保存的 Token。请使用原 Windows 用户登录，或重新填写 Token。"; }
     }

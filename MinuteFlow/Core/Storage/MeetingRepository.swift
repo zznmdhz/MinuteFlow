@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 protocol MeetingRepository {
     func createSession(title: String, sourceSelection: AudioSourceSelection) throws -> MeetingSession
@@ -125,7 +126,9 @@ struct LocalMeetingRepository: MeetingRepository {
             guard var session = decodeSession(in: entry) else { continue }
             index.paths[session.id] = entry
             let firstLoad = index.loaded.insert(session.id).inserted
-            if firstLoad { session = (try? migrateToReadableFlatLayout(session, from: entry)) ?? session }
+            if firstLoad && !fileManager.fileExists(atPath: entry.appending(path: "transcript.md").path) {
+                session = (try? migrateToReadableFlatLayout(session, from: entry)) ?? session
+            }
             if firstLoad && session.recordingStatus.isActive {
                 session.recordingStatus = .interrupted
                 session.endTime = session.endTime ?? session.updatedAt
@@ -163,17 +166,22 @@ struct LocalMeetingRepository: MeetingRepository {
     }
 
     func saveTranscript(_ segments: [TranscriptSegment], sessionID: UUID) throws -> URL {
-        let url = sessionDirectory(for: sessionID).appending(path: "逐字稿.json")
-        try writeIfChanged(encoder.encode(segments), to: url)
-        let markdown = segments.map { segment in
-            let label = segment.speakerID ?? segment.source.title
-            return "### \(Self.timestamp(segment.startTime)) · \(label)\n\n\(segment.normalizedText ?? segment.text)"
-        }.joined(separator: "\n\n")
-        try writeIfChanged(Data(markdown.utf8), to: transcriptMarkdownURL(for: sessionID))
+        let directory = sessionDirectory(for: sessionID)
+        let url = transcriptMarkdownURL(for: sessionID)
+        let session = decodeSession(in: directory)
+        let data = try TranscriptMarkdown.encode(segments, title: session?.title ?? directory.lastPathComponent,
+            date: session?.startTime, names: session?.speakerNames ?? [:])
+        guard !url.isSymbolicLink, url.resolvingSymlinksInPath().path == url.standardizedFileURL.path else {
+            throw AudioRetentionCleanup.Failure.unsafePath
+        }
+        try writeIfChanged(data, to: url)
+        guard try Data(contentsOf: url) == data else { throw TranscriptMarkdown.Failure.malformed }
         return url
     }
 
     func loadTranscript(sessionID: UUID) throws -> [TranscriptSegment] {
+        let markdown = transcriptMarkdownURL(for: sessionID)
+        if fileManager.fileExists(atPath: markdown.path) { return try TranscriptMarkdown.decode(Data(contentsOf: markdown)) }
         let url = sessionDirectory(for: sessionID).appending(path: "逐字稿.json")
         guard fileManager.fileExists(atPath: url.path) else { return [] }
         return try decoder.decode([TranscriptSegment].self, from: Data(contentsOf: url))
@@ -220,7 +228,12 @@ struct LocalMeetingRepository: MeetingRepository {
         return directory
     }
 
-    func transcriptMarkdownURL(for id: UUID) -> URL { sessionDirectory(for: id).appending(path: "逐字稿.md") }
+    func transcriptMarkdownURL(for id: UUID) -> URL {
+        let directory = sessionDirectory(for: id)
+        let current = directory.appending(path: "transcript.md")
+        let legacy = directory.appending(path: "逐字稿.md")
+        return !fileManager.fileExists(atPath: current.path) && fileManager.fileExists(atPath: legacy.path) ? legacy : current
+    }
     func summaryMarkdownURL(for id: UUID) -> URL { sessionDirectory(for: id).appending(path: "会议纪要.md") }
     func formattedDocumentURL(for id: UUID) -> URL { sessionDirectory(for: id).appending(path: "AI排版文稿.md") }
     func diarizationURL(for id: UUID) -> URL { sessionDirectory(for: id).appending(path: "说话人时间轴.json") }
@@ -350,6 +363,23 @@ struct LocalMeetingRepository: MeetingRepository {
                 return session
             }
         }
+        let md = directory.appending(path: "transcript.md")
+        if let id = UUID(uuidString: directory.lastPathComponent), !md.isSymbolicLink,
+           md.resolvingSymlinksInPath().path == md.standardizedFileURL.path,
+           let data = try? Data(contentsOf: md), let segments = try? TranscriptMarkdown.decode(data), !segments.isEmpty {
+            let header = TranscriptMarkdown.header(data)
+            let start = header.date ?? (try? md.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+            let duration = segments.map(\.endTime).max() ?? 0
+            var session = MeetingSession(id: id, title: header.title ?? directory.lastPathComponent,
+                sourceSelection: .both, startTime: start, duration: duration, recordingStatus: .completed,
+                createdAt: start, updatedAt: start)
+            session.transcriptFileURL = md
+            session.endTime = start.addingTimeInterval(duration)
+            session.speakerNames = segments.reduce(into: [:]) { names, segment in
+                if let key = segment.speakerID, let label = segment.markdownSpeakerLabel { names[key] = label }
+            }
+            return session
+        }
         return nil
     }
 
@@ -412,4 +442,73 @@ struct LocalMeetingRepository: MeetingRepository {
         formatter.dateFormat = "yyyy-MM-dd_HHmm"
         return formatter
     }()
+}
+
+/// Only explicit new-session opt-out authorizes removal. Never enumerate audio by suffix.
+enum AudioRetentionCleanup {
+    enum Failure: LocalizedError {
+        case notReady, unsafePath, missingSavedText
+        var errorDescription: String? {
+            switch self {
+            case .notReady: "转写或说话人处理未完成；临时音频继续保留。"
+            case .unsafePath: "音频路径不属于当前会议的普通文件，未执行清理。"
+            case .missingSavedText: "尚未确认完整逐字稿已保存，未执行音频清理。"
+            }
+        }
+    }
+
+    static func removeAudio(for original: MeetingSession, directory: URL,
+                            savedSegments: [TranscriptSegment], explicitlyDiscardIncomplete: Bool = false) throws -> MeetingSession {
+        guard original.retainAudio == false, !original.recordingStatus.isActive,
+              explicitlyDiscardIncomplete || (original.recordingStatus == .completed && original.transcriptionComplete == true
+                && original.speakerAnalysisCompleted == true) else {
+            throw Failure.notReady
+        }
+        let fm = FileManager.default
+        let base = directory.standardizedFileURL
+        guard base.isFileURL, base.resolvingSymlinksInPath() == base else { throw Failure.unsafePath }
+        let canonical = base.appendingPathComponent("transcript.md")
+        let markdown = fm.fileExists(atPath: canonical.path) ? canonical : base.appendingPathComponent("逐字稿.md")
+        if !explicitlyDiscardIncomplete {
+            guard !savedSegments.isEmpty, savedSegments.allSatisfy(\.isFinal),
+                  savedSegments.contains(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+                  !markdown.isSymbolicLink, markdown.resolvingSymlinksInPath().path == markdown.path,
+                  let bytes = try? Data(contentsOf: markdown), TranscriptMarkdown.isCurrent(bytes),
+                  (try? TranscriptMarkdown.decode(bytes)) == savedSegments else { throw Failure.missingSavedText }
+            let file = open(markdown.path, O_RDONLY | O_NOFOLLOW)
+            guard file >= 0 else { throw Failure.missingSavedText }
+            defer { close(file) }
+            let folder = open(base.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard folder >= 0 else { throw Failure.missingSavedText }
+            defer { close(folder) }
+            guard fcntl(file, F_FULLFSYNC) == 0, fsync(folder) == 0 else { throw Failure.missingSavedText }
+        }
+        let urls = [original.systemAudioURL, original.microphoneAudioURL, original.mixedAudioURL].compactMap { $0 }
+        // Preflight every candidate before deleting the first one. Missing paths are
+        // tolerated so a crash during cleanup can be completed idempotently.
+        for url in urls {
+            guard url.isFileURL, url.standardizedFileURL.deletingLastPathComponent() == base,
+                  ["m4a", "wav", "aac"].contains(url.pathExtension.lowercased()),
+                  url.standardizedFileURL.resolvingSymlinksInPath() == url.standardizedFileURL else { throw Failure.unsafePath }
+            if let attributes = try? fm.attributesOfItem(atPath: url.path),
+               attributes[.type] as? FileAttributeType != .typeRegular { throw Failure.unsafePath }
+        }
+        for url in Set(urls) where fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+        var session = original
+        session.systemAudioURL = nil
+        session.microphoneAudioURL = nil
+        session.mixedAudioURL = nil
+        session.mixState = nil
+        session.mixMessage = nil
+        session.audioCleanupState = .discarded
+        session.audioCleanupMessage = explicitlyDiscardIncomplete
+            ? "已按你的确认清除待处理音频；现有文字仍保留，但缺失内容无法再从音频补全。"
+            : "完整逐字稿已保存，按本场设置清除了临时音频；不可回放或重新识别。"
+        session.updatedAt = Date()
+        return session
+    }
+}
+
+private extension URL {
+    var isSymbolicLink: Bool { (try? resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true }
 }

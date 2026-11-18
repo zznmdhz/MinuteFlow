@@ -7,6 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        A01100000000000000000005 /* MeetingTextReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = A02200000000000000000005 /* MeetingTextReceiver.swift */; };
+        A01100000000000000000001 /* MiniPushOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = A02200000000000000000001 /* MiniPushOutbox.swift */; };
+        A01100000000000000000002 /* MiniPushService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A02200000000000000000002 /* MiniPushService.swift */; };
+        A01100000000000000000003 /* SSHMiniPushTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A02200000000000000000003 /* SSHMiniPushTransport.swift */; };
+        A01100000000000000000004 /* MiniPushSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A02200000000000000000004 /* MiniPushSettingsView.swift */; };
 		0380A25D9C167845BE886F9F /* AudioLevelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D94C1303E5571332B104BDC /* AudioLevelView.swift */; };
 		0429D757A3553A3223EF81BB /* MenuBarContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B7AF7F8F060D26B36DFE464 /* MenuBarContent.swift */; };
 		04E52748A1033241C5929555 /* CredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D81EDDA49E591C5C0D601998 /* CredentialStore.swift */; };
@@ -28,6 +33,7 @@
 		3BA2CB03D537CA1DFED99E22 /* CredentialStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50ED0007AD8075DDA865910D /* CredentialStoreTests.swift */; };
 		3C1413D19E85FA63BB5BA82F /* AudioCaptureService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 006A4E8E1E9DA0DBA1AB5AFA /* AudioCaptureService.swift */; };
 		405466813290B9BECE89C9C7 /* TranscriptSegment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7554B30F223CC66A39FAF94C /* TranscriptSegment.swift */; };
+		AB512FA884D641F983DF172A /* TranscriptMarkdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB512FA884D641F983DF172B /* TranscriptMarkdown.swift */; };
 		40E4B417A95551A82D68EC5C /* TranscriptSpeakerAligner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E357023017D2F43745AEC19 /* TranscriptSpeakerAligner.swift */; };
 		430C0ADD4266C740E7B0605D /* PermissionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 754A62A2B532D15A6A79FD73 /* PermissionManager.swift */; };
 		43C5FB0447DE665606E06ACA /* AudioLevelMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 658182D53FB832E9DCFB2EC6 /* AudioLevelMeter.swift */; };
@@ -88,6 +94,11 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+        A02200000000000000000005 /* MeetingTextReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingTextReceiver.swift; sourceTree = "<group>"; };
+        A02200000000000000000001 /* MiniPushOutbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniPushOutbox.swift; sourceTree = "<group>"; };
+        A02200000000000000000002 /* MiniPushService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniPushService.swift; sourceTree = "<group>"; };
+        A02200000000000000000003 /* SSHMiniPushTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHMiniPushTransport.swift; sourceTree = "<group>"; };
+        A02200000000000000000004 /* MiniPushSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniPushSettingsView.swift; sourceTree = "<group>"; };
 		006A4E8E1E9DA0DBA1AB5AFA /* AudioCaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioCaptureService.swift; sourceTree = "<group>"; };
 		039CE518AE920B0F8ACA4449 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		08352D40473C2539B7F2C0EA /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
@@ -117,6 +128,7 @@
 		6F7C44D205B53410D23F89AB /* SpeakerTimelineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakerTimelineTests.swift; sourceTree = "<group>"; };
 		754A62A2B532D15A6A79FD73 /* PermissionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionManager.swift; sourceTree = "<group>"; };
 		7554B30F223CC66A39FAF94C /* TranscriptSegment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptSegment.swift; sourceTree = "<group>"; };
+		AB512FA884D641F983DF172B /* TranscriptMarkdown.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TranscriptMarkdown.swift; sourceTree = "<group>"; };
 		756020D59429A366922B8E35 /* AudioSourceSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioSourceSelection.swift; sourceTree = "<group>"; };
 		7833BBC71FC56AC7787B06E4 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		7B7AF7F8F060D26B36DFE464 /* MenuBarContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarContent.swift; sourceTree = "<group>"; };
@@ -179,10 +191,22 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+        A03300000000000000000001 /* MiniPush */ = {
+            isa = PBXGroup;
+            children = (
+                A02200000000000000000001 /* MiniPushOutbox.swift */,
+                A02200000000000000000002 /* MiniPushService.swift */,
+                A02200000000000000000003 /* SSHMiniPushTransport.swift */,
+                A02200000000000000000005 /* MeetingTextReceiver.swift */,
+            );
+            path = MiniPush;
+            sourceTree = "<group>";
+        };
 		00492BD28B2C2723979A2ED6 /* Settings */ = {
 			isa = PBXGroup;
 			children = (
 				7E4DD7C7BC771AEEB71CA116 /* SettingsView.swift */,
+                A02200000000000000000004 /* MiniPushSettingsView.swift */,
 			);
 			path = Settings;
 			sourceTree = "<group>";
@@ -226,6 +250,7 @@
 				3C8346BD58AC4424CD9CDB61 /* Audio */,
 				507871EA2A1E2F6945F3D2E3 /* Diagnostics */,
 				FD46677E85143564CC9CBCCC /* Location */,
+                A03300000000000000000001 /* MiniPush */,
 				875D4EC5AD185E01756C3000 /* Permissions */,
 				2098B70E5006208A4C009D5C /* Recording */,
 				8C7CC1E3A483E8809E978EA5 /* Security */,
@@ -363,6 +388,7 @@
 				ADDC892940A918DCEC413C9D /* RecordingStatus.swift */,
 				9E9DE0EBC33F29D3B2F04828 /* SpeakerDiarization.swift */,
 				7554B30F223CC66A39FAF94C /* TranscriptSegment.swift */,
+				AB512FA884D641F983DF172B /* TranscriptMarkdown.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -548,6 +574,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+                A01100000000000000000001 /* MiniPushOutbox.swift in Sources */,
+                A01100000000000000000002 /* MiniPushService.swift in Sources */,
+                A01100000000000000000003 /* SSHMiniPushTransport.swift in Sources */,
+                A01100000000000000000005 /* MeetingTextReceiver.swift in Sources */,
+                A01100000000000000000004 /* MiniPushSettingsView.swift in Sources */,
 				DCD2158C735ED7766CA01840 /* AIConnectionDiagnostics.swift in Sources */,
 				29B0FF5BA35EE9C770049528 /* APIRequestAuthentication.swift in Sources */,
 				7BC47C5B35ECDAEA0673D774 /* ASRStreamDecoder.swift in Sources */,
@@ -592,6 +623,7 @@
 				75D1FC6BD569F7A8E480B5B2 /* TestAudioFactory.swift in Sources */,
 				F301FA4FB18159E633287650 /* TranscriptNormalizer.swift in Sources */,
 				405466813290B9BECE89C9C7 /* TranscriptSegment.swift in Sources */,
+				AB512FA884D641F983DF172A /* TranscriptMarkdown.swift in Sources */,
 				40E4B417A95551A82D68EC5C /* TranscriptSpeakerAligner.swift in Sources */,
 				F9A448314DC02798A0F377C6 /* WAVChunkWriter.swift in Sources */,
 			);
@@ -692,7 +724,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 22;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -707,7 +739,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.14.0;
+				MARKETING_VERSION = 0.17.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -753,7 +785,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 22;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -774,7 +806,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 0.14.0;
+				MARKETING_VERSION = 0.17.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;

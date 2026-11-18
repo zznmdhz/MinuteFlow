@@ -71,7 +71,8 @@ struct RemoteSummaryClient: SummaryClient, Sendable {
                 .init(role: "user", content: userContent)
             ],
             temperature: 0.2,
-            stream: false
+            stream: false,
+            thinking: MiMoThinkingConfiguration.disabledFor(endpoint: configuration.endpoint)
         )
         var request = URLRequest(url: configuration.endpoint, timeoutInterval: 180)
         request.httpMethod = "POST"
@@ -130,10 +131,23 @@ private struct ChatRequest: Encodable {
     let messages: [Message]
     let temperature: Double
     let stream: Bool
+    let thinking: MiMoThinkingConfiguration?
 
     struct Message: Encodable {
         let role: String
         let content: String
+    }
+}
+
+/// MiMo V2.6 enables deep thinking by default, unlike the retired text model.
+/// Transcription editing and summaries should return directly within the timeout.
+struct MiMoThinkingConfiguration: Encodable {
+    let type: String
+
+    static func disabledFor(endpoint: URL) -> Self? {
+        guard let host = endpoint.host?.lowercased(),
+              host == "xiaomimimo.com" || host.hasSuffix(".xiaomimimo.com") else { return nil }
+        return .init(type: "disabled")
     }
 }
 

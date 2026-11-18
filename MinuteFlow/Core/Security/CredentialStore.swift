@@ -17,18 +17,11 @@ enum CredentialStore {
         keychainService: String = "com.minuteflow.models",
         fallbackDirectory: URL = defaultFallbackDirectory
     ) throws -> StoredCredentialResult {
-        // A protected-file credential only exists after the user explicitly
-        // chose that fallback. It must therefore be authoritative. Older
-        // builds preferred any stale Keychain item, which made a newly tested
-        // local credential appear to "expire" after the next launch.
+        // Local encrypted storage is authoritative. Never query Keychain, even
+        // when this file is absent: startup and upgrades must not display prompts.
         let url = fallbackURL(for: key, directory: fallbackDirectory)
         if FileManager.default.fileExists(atPath: url.path) {
             return StoredCredentialResult(value: try readProtectedFile(from: url), backend: .protectedFile)
-        }
-
-        if let keychainValue = try? KeychainStore.read(key: key, service: keychainService),
-           !keychainValue.isEmpty {
-            return StoredCredentialResult(value: keychainValue, backend: .keychain)
         }
 
         return StoredCredentialResult(value: "", backend: nil)
@@ -45,28 +38,16 @@ enum CredentialStore {
         let fallbackURL = fallbackURL(for: key, directory: fallbackDirectory)
 
         if value.isEmpty {
-            try? KeychainStore.write("", key: key, service: keychainService)
             if FileManager.default.fileExists(atPath: fallbackURL.path) {
                 try FileManager.default.removeItem(at: fallbackURL)
             }
             return nil
         }
 
-        do {
-            try KeychainStore.write(value, key: key, service: keychainService)
-            let verified = try KeychainStore.read(key: key, service: keychainService)
-            guard verified == value else { throw CredentialStoreError.verificationFailed }
-            if FileManager.default.fileExists(atPath: fallbackURL.path) {
-                try? FileManager.default.removeItem(at: fallbackURL)
-            }
-            return .keychain
-        } catch {
-            guard allowProtectedFileFallback else { throw error }
-            try writeProtectedFile(value, to: fallbackURL, directory: fallbackDirectory)
-            let verified = try readProtectedFile(from: fallbackURL)
-            guard verified == value else { throw CredentialStoreError.verificationFailed }
-            return .protectedFile
-        }
+        try writeProtectedFile(value, to: fallbackURL, directory: fallbackDirectory)
+        let verified = try readProtectedFile(from: fallbackURL)
+        guard verified == value else { throw CredentialStoreError.verificationFailed }
+        return .protectedFile
     }
 
     static let defaultFallbackDirectory = FileManager.default.urls(

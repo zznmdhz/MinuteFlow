@@ -32,6 +32,8 @@ public sealed class MeetingSession
     public string? DiarizationFileURL { get; set; }
     public Dictionary<string, string>? SpeakerNames { get; set; }
     public bool? TitleWasAutomaticallyGenerated { get; set; }
+    public string? TitleGenerationError { get; set; }
+    public string? SummaryGenerationError { get; set; }
     public DateTimeOffset? PostTranscriptionCompletedAt { get; set; }
     public double? PostTranscriptionCompletedDuration { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.Now;
@@ -76,7 +78,7 @@ public sealed class ModelConfiguration
     public string BaseUrl { get; set; } = "https://token-plan-cn.xiaomimimo.com/v1";
     [JsonIgnore] public string Token { get; set; } = "";
     public string AsrModel { get; set; } = "mimo-v2.5-asr";
-    public string TextModel { get; set; } = "mimo-v2.5";
+    public string TextModel { get; set; } = "mimo-v2.6-flash";
     public string Language { get; set; } = "auto";
     public ASRProtocol Protocol { get; set; }
     public bool AsrEnabled { get; set; } = true;
@@ -86,4 +88,12 @@ public sealed class ModelConfiguration
     public string? MicrophoneDeviceId { get; set; }
     public bool IsConfigured => Uri.TryCreate(BaseUrl, UriKind.Absolute, out var url) && url.Scheme == "https" && !string.IsNullOrWhiteSpace(Token) && !string.IsNullOrWhiteSpace(AsrModel);
     public bool UsesMiMo => Protocol == ASRProtocol.MiMo || (Protocol == ASRProtocol.Auto && Uri.TryCreate(BaseUrl, UriKind.Absolute, out var u) && (u.Host.Equals("xiaomimimo.com", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".xiaomimimo.com", StringComparison.OrdinalIgnoreCase)));
+    public bool MigrateRetiredTextModel()
+    {
+        if (!Uri.TryCreate(BaseUrl, UriKind.Absolute, out var url) || !url.Host.StartsWith("token-plan-", StringComparison.OrdinalIgnoreCase) || !url.Host.EndsWith(".xiaomimimo.com", StringComparison.OrdinalIgnoreCase)) return false;
+        var replacement = TextModel switch { "mimo-v2.5" => "mimo-v2.6-flash", "mimo-v2.5-pro" => "mimo-v2.6-pro", _ => TextModel };
+        if (replacement == TextModel) return false;
+        TextModel = replacement;
+        return true;
+    }
 }

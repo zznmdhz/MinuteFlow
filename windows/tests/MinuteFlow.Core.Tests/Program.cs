@@ -7,6 +7,16 @@ var checks = new List<(string Name, Func<Task> Run)>();
 void Check(string name, Action action) => checks.Add((name, () => { action(); return Task.CompletedTask; }));
 void AsyncCheck(string name, Func<Task> action) => checks.Add((name, action));
 
+Check("Retired Token Plan text models migrate without changing custom providers or ASR", () =>
+{
+    var config = new ModelConfiguration { TextModel = "mimo-v2.5" };
+    True(config.MigrateRetiredTextModel(), "retired Flash migrates"); Equal("mimo-v2.6-flash", config.TextModel); Equal("mimo-v2.5-asr", config.AsrModel);
+    True(!config.MigrateRetiredTextModel(), "migration is idempotent");
+    config.TextModel = "mimo-v2.5-pro"; True(config.MigrateRetiredTextModel(), "retired Pro migrates"); Equal("mimo-v2.6-pro", config.TextModel);
+    config.BaseUrl = "https://models.example.com/v1"; config.TextModel = "mimo-v2.5";
+    True(!config.MigrateRetiredTextModel(), "custom models are unchanged"); Equal("mimo-v2.5", config.TextModel);
+});
+
 Check("Swift metadata and transcript keep unknown fields and speaker IDs", () =>
 {
     var session = JsonSerializer.Deserialize<MeetingSession>(Fixture("swift-session.json"), MeetingRepository.Json)!;

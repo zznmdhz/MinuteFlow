@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Fail before version checks or compilation; never fall back to ad-hoc signing.
+python3 scripts/macos-signing.py preflight
 node scripts/check-version.mjs
 release_version=$(node -p 'JSON.parse(require("fs").readFileSync("version.json")).version')
 release_build=$(node -p 'JSON.parse(require("fs").readFileSync("version.json")).build')
@@ -26,7 +28,6 @@ plist="$bundle/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $release_build" "$plist"
 /usr/libexec/PlistBuddy -c 'Set :LSMinimumSystemVersion 14.0' "$plist"
 xattr -cr "$bundle"
-codesign --force --sign - --entitlements MinuteFlow/Supporting/MinuteFlow.entitlements "$bundle"
-codesign --verify --deep --strict "$bundle"
+python3 scripts/macos-signing.py sign "$bundle"
 ditto -c -k --sequesterRsrc --keepParent "$bundle" "artifacts/MinuteFlow-v$release_version-macOS-universal.zip"
 printf 'MACOS_STAGED_APP=%s\n' "$bundle"

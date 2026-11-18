@@ -106,6 +106,7 @@ public partial class MainWindow : Window
         foreach (ComboBoxItem source in SourcePicker.Items) if (source.Tag as string == session.SourceSelection) SourcePicker.SelectedItem = source;
         dirtyTranscript = dirtySummary = dirtyDocument = false; livePreviews.Clear(); lastFinalTime = transcript.Select(s => s.EndTime).DefaultIfEmpty().Max(); loading = false;
         RenderTranscript(); RefreshStatus();
+        ShowGenerationErrors(session);
     }
     private void NewRecording(object sender, RoutedEventArgs e)
     {
@@ -174,7 +175,7 @@ public partial class MainWindow : Window
         finally { await ended.DisposeAsync(); engine = null; operation.Dispose(); operation = null; operationTask = null; FlushEdits(); ReloadHistory(); RefreshStatus(); }
         if (current is not null && transcript.Count > 0 && !closing)
         {
-            await RunOperation(async token => { if (settings.Configuration.AutomaticTitle) await GenerateTitleAsync(current, transcript, token); if (settings.Configuration.AutomaticSummary) await GenerateDocumentAsync(false, token); });
+            await RunOperation(GenerateAutomaticDocumentsAsync);
         }
     }
     private void RefreshStatus()
@@ -322,9 +323,40 @@ public partial class MainWindow : Window
         await RunOperation(async token =>
         {
             await PostTranscriber.RunAsync(meeting, repository, settings, client, transcript, (value, text) => { WorkProgress.Value = value; Notice(text); }, RenderTranscript, token);
-            if (settings.Configuration.AutomaticTitle) await GenerateTitleAsync(meeting, transcript, token);
-            if (settings.Configuration.AutomaticSummary) await GenerateDocumentAsync(false, token);
+            await GenerateAutomaticDocumentsAsync(token);
         });
+    }
+    private async Task GenerateAutomaticDocumentsAsync(CancellationToken token)
+    {
+        if (current is null) return;
+        if (settings.Configuration.AutomaticTitle)
+        {
+            try { await GenerateTitleAsync(current, transcript, token); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception error)
+            {
+                current.TitleGenerationError = RecordingEngine.SafeError(error, settings.Configuration.Token);
+                repository.Save(current);
+            }
+        }
+        if (settings.Configuration.AutomaticSummary)
+        {
+            try { await GenerateDocumentAsync(false, token); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception error)
+            {
+                current.SummaryGenerationError = RecordingEngine.SafeError(error, settings.Configuration.Token);
+                repository.Save(current);
+            }
+        }
+        ShowGenerationErrors(current);
+    }
+    private void ShowGenerationErrors(MeetingSession session)
+    {
+        var errors = new List<string>();
+        if (session.TitleGenerationError is not null) errors.Add("自动生成会议主题失败：" + session.TitleGenerationError);
+        if (session.SummaryGenerationError is not null) errors.Add("会议纪要生成失败：" + session.SummaryGenerationError);
+        if (errors.Count > 0) Notice(string.Join("\n", errors));
     }
     private async void GenerateSummary(object sender, RoutedEventArgs e) => await RunOperation(token => GenerateDocumentAsync(false, token));
     private async void GenerateDocument(object sender, RoutedEventArgs e) => await RunOperation(token => GenerateDocumentAsync(true, token));
@@ -335,7 +367,7 @@ public partial class MainWindow : Window
         var text = await client.SummarizeLongAsync(TranscriptText(transcript), settings.Configuration, formatted, token); token.ThrowIfCancellationRequested();
         loading = true;
         if (formatted) { DocumentEditor.Text = text; current.FormattedDocumentFileURL = "AI排版文稿.md"; repository.SaveDocument(current.Id, "AI排版文稿.md", text); }
-        else { SummaryEditor.Text = text; current.SummaryFileURL = "会议纪要.md"; repository.SaveDocument(current.Id, "会议纪要.md", text); }
+        else { SummaryEditor.Text = text; current.SummaryFileURL = "会议纪要.md"; current.SummaryGenerationError = null; repository.SaveDocument(current.Id, "会议纪要.md", text); }
         loading = false; current.UpdatedAt = DateTimeOffset.Now; repository.Save(current); Notice("AI 文档已保存，可直接在会议目录查看。");
     }
     private static string TranscriptText(IEnumerable<TranscriptSegment> segments) => string.Join("\n\n", segments.Select(s => $"{s.Label}\n{s.NormalizedText ?? s.Text}"));
@@ -352,7 +384,7 @@ public partial class MainWindow : Window
         var result = await client.CompleteAsync("根据会议内容生成一个具体简洁的中文会议主题（8–30字），只返回主题文字，不加日期、引号或说明。不要使用未命名会议、会议纪要等泛化标题。", evidence, settings.Configuration, token);
         token.ThrowIfCancellationRequested(); result = result.Split('\n')[0].Trim(' ', '"', '“', '”', '#', '*');
         if (result.Length < 2) throw new InvalidDataException("模型未返回有效会议主题。");
-        session = repository.Rename(session, result); session.TitleWasAutomaticallyGenerated = true; repository.Save(session);
+        session = repository.Rename(session, result); session.TitleWasAutomaticallyGenerated = true; session.TitleGenerationError = null; repository.Save(session);
         if (current?.Id == session.Id) { current = session; TitleDisplay.Text = session.Title; }
         Notice("主题和会议文件夹已同步更新。");
     }

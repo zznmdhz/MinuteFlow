@@ -1,5 +1,9 @@
 # MinuteFlow for macOS and Windows
 
+## 0.17.0 source candidate
+
+The macOS candidate adds per-meeting audio retention, Markdown-first transcripts and optional transcript-only SSH delivery to an explicitly configured macOS recipient. New AI minutes and formatted drafts are disabled; existing documents remain viewable. This is source only, not a signed release. See the [changelog](CHANGELOG.md) and [setup and validation](docs/markdown-sync.md). Windows was not revalidated for this candidate. Older feature descriptions below are historical where they conflict with this note.
+
 [Simplified Chinese](README.md) | English
 
 MinuteFlow is an open-source, native macOS 14+ meeting recorder and

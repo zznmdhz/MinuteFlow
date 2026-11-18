@@ -8,6 +8,11 @@ enum AudioMixState: String, Codable, Equatable, Sendable {
     case failed
 }
 
+enum AudioCleanupState: String, Codable, Equatable, Sendable {
+    case pending
+    case discarded
+}
+
 struct MeetingLocation: Codable, Equatable, Sendable {
     var displayName: String
     var latitude: Double
@@ -42,10 +47,21 @@ struct MeetingSession: Codable, Identifiable, Equatable, Sendable {
     /// Distinguishes the date-based placeholder from a title supplied by the user
     /// or generated from the transcript by the configured text model.
     var titleWasAutomaticallyGenerated: Bool? = nil
+    /// Keep AI failures visible when reopening a meeting or restarting the app.
+    var titleGenerationError: String? = nil
+    var summaryGenerationError: String? = nil
     /// Set only after the saved recording reached the end successfully. This
     /// avoids treating trailing silence as an endlessly resumable gap.
     var postTranscriptionCompletedAt: Date? = nil
     var postTranscriptionCompletedDuration: TimeInterval? = nil
+    /// Missing in historical metadata means KEEP. Freeze this choice at creation.
+    var retainAudio: Bool? = nil
+    var audioCleanupState: AudioCleanupState? = nil
+    var audioCleanupMessage: String? = nil
+    /// Explicit processing outcome, not inferred from nonempty text or end timestamps.
+    var transcriptionComplete: Bool? = nil
+    var speakerAnalysisCompleted: Bool? = nil
+    var keepsAudio: Bool { retainAudio ?? true }
     let createdAt: Date
     var updatedAt: Date
 }

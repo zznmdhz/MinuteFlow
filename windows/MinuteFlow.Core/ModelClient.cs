@@ -84,7 +84,9 @@ public sealed class ModelClient
         if (string.IsNullOrWhiteSpace(configuration.Token) || string.IsNullOrWhiteSpace(configuration.TextModel)) throw new InvalidOperationException("请先设置文本模型和 Token。");
         using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(configuration.BaseUrl, "chat/completions"));
         Authenticate(request, configuration.Token);
-        request.Content = new StringContent(JsonSerializer.Serialize(new { model = configuration.TextModel, messages = new[] { new { role = "system", content = system }, new { role = "user", content = text } }, stream = false }), Encoding.UTF8, "application/json");
+        var payload = new Dictionary<string, object> { ["model"] = configuration.TextModel, ["messages"] = new[] { new { role = "system", content = system }, new { role = "user", content = text } }, ["stream"] = false };
+        if (request.RequestUri!.Host.Equals("xiaomimimo.com", StringComparison.OrdinalIgnoreCase) || request.RequestUri.Host.EndsWith(".xiaomimimo.com", StringComparison.OrdinalIgnoreCase)) payload["thinking"] = new { type = "disabled" };
+        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
         return await PerformAsync(request, configuration.Token, cancellationToken);
     }
     public async Task<string> SummarizeLongAsync(string transcript, ModelConfiguration configuration, bool formatDocument, CancellationToken cancellationToken = default)

@@ -14,10 +14,37 @@ struct SettingsView: View {
                 .tabItem { Label("AI 服务", systemImage: "cpu") }
             diagnosticsSettings
                 .tabItem { Label("检测", systemImage: "stethoscope") }
+            VStack(spacing: 0) {
+                MiniPushSettingsView(service: DependencyContainer.shared.miniPush)
+                Button("预览补同步已有会议文字…") { coordinator.previewHistoricalTextSync() }
+                    .disabled(coordinator.status.isActive || coordinator.isPostTranscribing || coordinator.isAnalyzingSpeakers)
+                    .padding(10)
+            }
+                .tabItem { Label("同步到 Mini", systemImage: "arrow.up.doc") }
             privacySettings
                 .tabItem { Label("隐私", systemImage: "hand.raised") }
         }
         .frame(width: 700, height: 610)
+        .sheet(isPresented: $coordinator.historicalSyncPreviewPresented) { historicalSyncPreviewSheet }
+    }
+
+    private var historicalSyncPreviewSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("补同步会议文字预览").font(.title2)
+            Text("以下 \(coordinator.historicalSyncPreview.count) 场有已保存逐字稿。只传文字和必要元数据，不调用 AI、不发送音频、不删除原件。完整性未知会明确标注。")
+            List(coordinator.historicalSyncPreview) { session in
+                VStack(alignment: .leading) {
+                    Text(session.title)
+                    Text(session.startTime.formatted()).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Button("取消", role: .cancel) { coordinator.historicalSyncPreviewPresented = false }
+                Spacer()
+                Button("确认补同步以上会议") { coordinator.confirmHistoricalTextSync() }
+                    .disabled(coordinator.historicalSyncPreview.isEmpty || !DependencyContainer.shared.miniPush.configuration.enabled)
+            }
+        }.padding(20).frame(width: 620, height: 440)
     }
 
     private var recordingSettings: some View {
@@ -40,6 +67,23 @@ struct SettingsView: View {
                 Text("根据两路音频的实际音量判断，不依赖 AI 或网络。暂停后需主动继续；背景音乐或持续噪音可能使保护不触发。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            Section("音频保留") {
+                Toggle("保存会议音频", isOn: $coordinator.saveMeetingAudio)
+                    .disabled(coordinator.status.isActive)
+                Text("关闭后，音频仅临时用于转写和说话人分析，完整文字保存后清除；无法回听或重新识别。只影响新会议，不清理旧录音。异常时保留待处理音频并提示。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if !coordinator.pendingAudioSessions.isEmpty {
+                    Text("待处理临时音频：\(coordinator.pendingAudioSessions.count) 场")
+                    ForEach(coordinator.pendingAudioSessions) { session in
+                        HStack {
+                            Text(session.title).lineLimit(1)
+                            Spacer()
+                            Button("查看并处理") { coordinator.selectSession(session) }
+                                .disabled(coordinator.status.isActive || coordinator.isPostTranscribing || coordinator.isAnalyzingSpeakers)
+                        }
+                    }
+                }
             }
             Section("文件") {
                 Toggle("记录会议开始位置", isOn: $coordinator.recordMeetingLocation)
@@ -97,7 +141,7 @@ struct SettingsView: View {
                 }
                 CredentialPersistenceRow(state: models.credentialPersistenceState)
                 if !models.activeAPIKey.isEmpty {
-                    Text("输入框保持空白是为了不把 Token 明文重新显示出来；下方绿色状态表示重启后仍会自动读取。")
+                    Text("Token 使用本机加密文件保存，不访问系统钥匙串。输入框保持空白，重启后会自动读取。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -141,18 +185,13 @@ struct SettingsView: View {
                 }
             }
 
-            Section("会议总结（可选）") {
-                Toggle("启用会议总结", isOn: $models.summaryEnabled)
+            Section("历史会议标题整理（可选）") {
+                Toggle("启用文本模型", isOn: $models.summaryEnabled)
                 if models.summaryEnabled {
                     TextField("总结模型", text: $models.summaryModel, prompt: Text("填写当前套餐支持的文本模型"))
-                    Toggle("转写完成后自动生成", isOn: $models.automaticSummary)
-                    Toggle("自动生成会议主题并重命名文件夹", isOn: $models.automaticMeetingTitle)
-                    DisclosureGroup("纪要提示词") {
-                        TextEditor(text: $models.summaryPrompt)
-                            .font(.system(size: 12))
-                            .frame(minHeight: 100)
-                    }
-                    Text("ASR 模型负责听写，文本模型负责理解与总结；两者共用上面的 Base URL 和 Token，无需再创建连接。")
+
+
+                    Text("仅供手动整理历史会议标题。新版不生成纪要或 AI 排版文稿。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -161,7 +200,7 @@ struct SettingsView: View {
             Section("连接测试") {
                 DiagnosticRow(title: "配置", state: aiDiagnostics.configurationState)
                 DiagnosticRow(title: "语音识别", state: aiDiagnostics.asrState)
-                DiagnosticRow(title: "会议总结", state: aiDiagnostics.summaryState)
+                DiagnosticRow(title: "文本模型", state: aiDiagnostics.summaryState)
 
                 HStack {
                     Button {
@@ -294,7 +333,8 @@ struct SettingsView: View {
     private var privacySettings: some View {
         Form {
             Section("数据流向") {
-                LabeledContent("原始录音", value: "始终保存在本机")
+                LabeledContent("新会议音频", value: coordinator.saveMeetingAudio ? "在本机保留" : "处理期间缓存，成功后清除")
+                LabeledContent("会议文字同步", value: "按“同步到 Mini”设置发送；不发送音频")
                 LabeledContent("语音片段") {
                     Text(models.asrEnabled ? "发送到 \(models.serviceDisplayName)" : "不发送")
                 }
@@ -304,7 +344,7 @@ struct SettingsView: View {
                 LabeledContent("会议位置", value: coordinator.recordMeetingLocation ? "仅保存在本机会议记录" : "不记录")
             }
             Section {
-                Label("默认只保存到 macOS 钥匙串。若钥匙串失败，不会自动写文件；你可在明确的安全提示后主动选择本机 AES-GCM 加密文件。Token 不会写入会议文件或日志。", systemImage: "key.fill")
+                Label("Token 使用本机私有加密文件保存，不访问系统钥匙串，不写入会议文件或同步内容。", systemImage: "key.fill")
                     .foregroundStyle(.secondary)
             }
         }

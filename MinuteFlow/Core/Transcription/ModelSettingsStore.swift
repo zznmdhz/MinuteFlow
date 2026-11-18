@@ -27,7 +27,7 @@ enum CredentialPersistenceState: Equatable, Sendable {
         case .unsaved: "Token 已修改，点击“保存”后才会生效"
         case .fallbackAvailable(let message): "钥匙串保存失败：\(message)；尚未写入本机文件"
         case .savedToKeychain: "已安全保存到 macOS 钥匙串"
-        case .savedToProtectedFile: "系统钥匙串不可用；已保存到仅当前用户可读的本机保护文件"
+        case .savedToProtectedFile: "已加密保存在本机，仅当前用户可读；不使用钥匙串"
         case .failure(let message): message
         }
     }
@@ -92,15 +92,18 @@ final class ModelSettingsStore: ObservableObject {
 
         let migratedBaseURL = defaults.string(forKey: LegacyKeys.sttBaseURL)
         connectionName = defaults.string(forKey: Keys.connectionName) ?? "MiMo Token Plan"
-        baseURL = defaults.string(forKey: Keys.baseURL)
+        let resolvedConnectionURL = defaults.string(forKey: Keys.baseURL)
             ?? (migratedBaseURL?.isEmpty == false ? migratedBaseURL! : "https://token-plan-cn.xiaomimimo.com/v1")
+        baseURL = resolvedConnectionURL
 
         var currentCredential = StoredCredentialResult(value: "", backend: nil)
         var legacyCredential = StoredCredentialResult(value: "", backend: nil)
         var credentialReadError: Error?
         do {
             currentCredential = try credentialStore.read(Keys.apiKey)
-            legacyCredential = try credentialStore.read(LegacyKeys.sttAPIKey)
+            if currentCredential.value.isEmpty {
+                legacyCredential = try credentialStore.read(LegacyKeys.sttAPIKey)
+            }
         } catch {
             credentialReadError = error
         }
@@ -136,9 +139,14 @@ final class ModelSettingsStore: ObservableObject {
         }
 
         summaryEnabled = defaults.object(forKey: Keys.summaryEnabled) as? Bool ?? false
-        summaryModel = defaults.string(forKey: Keys.summaryModel)
+        let savedSummaryModel = defaults.string(forKey: Keys.summaryModel)
             ?? defaults.string(forKey: LegacyKeys.summaryModel)
             ?? ""
+        let migratedSummaryModel = Self.currentSummaryModel(savedSummaryModel, baseURL: resolvedConnectionURL)
+        summaryModel = migratedSummaryModel
+        if migratedSummaryModel != savedSummaryModel {
+            defaults.set(migratedSummaryModel, forKey: Keys.summaryModel)
+        }
         automaticSummary = defaults.bool(forKey: Keys.automaticSummary)
         automaticMeetingTitle = defaults.object(forKey: Keys.automaticMeetingTitle) as? Bool ?? true
         summaryPrompt = defaults.string(forKey: Keys.summaryPrompt)
@@ -168,6 +176,7 @@ final class ModelSettingsStore: ObservableObject {
     func clearSavedCredential() {
         do {
             _ = try credentialStore.write("", Keys.apiKey, false)
+            _ = try credentialStore.write("", LegacyKeys.sttAPIKey, false)
             persistedAPIKey = ""
             apiKey = ""
             credentialPersistenceState = .missing
@@ -242,9 +251,7 @@ final class ModelSettingsStore: ObservableObject {
             credentialPersistenceState = Self.persistenceState(for: backend)
             runtimeConfigurationRevision &+= 1
         } catch {
-            credentialPersistenceState = allowProtectedFileFallback
-                ? .failure(error.localizedDescription)
-                : .fallbackAvailable(String(error.localizedDescription.prefix(160)))
+            credentialPersistenceState = .failure("Token 本机加密保存失败：\(error.localizedDescription)")
         }
     }
 
@@ -270,6 +277,18 @@ final class ModelSettingsStore: ObservableObject {
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: trimmed), url.scheme == "https", url.host != nil else { return nil }
         return url
+    }
+
+    /// Token Plan stopped accepting the old text model IDs on 2026-10-21.
+    /// Restrict migration to that service; custom providers and ASR are untouched.
+    static func currentSummaryModel(_ model: String, baseURL: String) -> String {
+        guard let host = URL(string: baseURL)?.host?.lowercased(),
+              host.hasPrefix("token-plan-"), host.hasSuffix(".xiaomimimo.com") else { return model }
+        switch model {
+        case "mimo-v2.5": return "mimo-v2.6-flash"
+        case "mimo-v2.5-pro": return "mimo-v2.6-pro"
+        default: return model
+        }
     }
 
     private static func endpoint(baseURL: String, suffix: String) -> URL? {
