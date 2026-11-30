@@ -479,6 +479,7 @@ private struct RecorderView: View {
 private struct RecordingFilesPanel: View {
     @EnvironmentObject private var coordinator: RecordingCoordinator
     let session: MeetingSession
+    @RecordingViewState private var confirmWaiver = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -496,12 +497,15 @@ private struct RecordingFilesPanel: View {
                 if session.audioCleanupState == .pending {
                     HStack {
                         Button("继续处理并清理") { Task { await coordinator.retryCurrentAudioProcessing() } }
+                        if coordinator.canWaiveSpeakerAnalysis {
+                            Button("保留文字，放弃分人") { confirmWaiver = true }
+                        }
                     }.disabled(coordinator.status.isActive || coordinator.isPostTranscribing || coordinator.isAnalyzingSpeakers)
                 }
             }
             if let silentSources = session.silentSources, !silentSources.isEmpty {
                 Label(
-                    "\(silentSources.map(\.title).joined(separator: "、"))没有检测到有效声音",
+                    "\(silentSources.map(\.title).joined(separator: "、"))缺失、无声或无法分析",
                     systemImage: "speaker.slash.fill"
                 )
                 .font(.caption)
@@ -551,7 +555,11 @@ private struct RecordingFilesPanel: View {
         }
         .padding(20)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
-
+        .confirmationDialog("清除本场临时音频？", isPresented: $confirmWaiver) {
+            Button("放弃分人并清理音频", role: .destructive) { coordinator.waiveSpeakerAnalysisAndCleanUp() }
+        } message: {
+            Text("逐字稿会保留。清除后不能回听或重新区分说话人。")
+        }
     }
 }
 
@@ -601,6 +609,15 @@ private struct TranscriptPanel: View {
     @RecordingViewState private var viewMode: TranscriptViewMode = .edited
     @RecordingViewState private var speakerPendingRename: String?
     @RecordingViewState private var speakerNameDraft = ""
+    @RecordingViewState private var speakerFilter: String? = nil
+
+    private var visibleSegments: [TranscriptSegment] {
+        guard let speakerFilter else { return coordinator.transcriptSegments }
+        if speakerFilter == "__unknown__" {
+            return coordinator.transcriptSegments.filter { $0.isFinal && $0.speakerID == nil }
+        }
+        return coordinator.transcriptSegments.filter { $0.speakerID == speakerFilter }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -612,16 +629,17 @@ private struct TranscriptPanel: View {
                    coordinator.transcriptSegments.contains(where: \.isFinal) {
                     if coordinator.isAnalyzingSpeakers {
                         ProgressView().controlSize(.small)
+                        Button("取消分人") { coordinator.cancelSpeakerAnalysis() }.controlSize(.small)
                     } else {
                         Button(
                             coordinator.speakerTurns.isEmpty ? "分析说话人" : "重新分析",
                             systemImage: "person.2.wave.2"
                         ) {
-                            Task { await coordinator.analyzeCurrentMeetingSpeakers() }
+                            coordinator.startSpeakerAnalysis()
                         }
                         .controlSize(.small)
-                        .disabled(coordinator.status.isActive)
-                        .help("在本机分析声纹并生成说话人时间轴，不上传声纹")
+                        .disabled(!coordinator.canAnalyzeSpeakers || coordinator.isPostTranscribing || coordinator.speakerPreviewMessage != nil)
+                        .help("在本机区分本场说话人，不录入声纹；重新分析需要音频。")
                     }
                     Button("逐字稿文件", systemImage: "folder") {
                         coordinator.revealTranscriptInFinder()
@@ -690,6 +708,26 @@ private struct TranscriptPanel: View {
                 Text(coordinator.speakerAnalysisMessage)
                     .font(.caption)
                     .foregroundStyle(coordinator.speakerTurns.isEmpty ? Color.secondary : Color.green)
+                if let preview = coordinator.speakerPreviewMessage {
+                    HStack {
+                        Text(preview).font(.caption)
+                        Button("应用新标签") { coordinator.applySpeakerPreview() }
+                        Button("保留旧标签") { coordinator.cancelSpeakerAnalysis() }
+                    }
+                }
+                if !coordinator.status.isActive {
+                    HStack {
+                        Picker("说话人", selection: $speakerFilter) {
+                            Text("全部").tag(nil as String?)
+                            Text("待确认").tag(Optional("__unknown__"))
+                            ForEach(coordinator.speakerIDs, id: \.self) { id in
+                                Text(coordinator.speakerDisplayName(for: id)).tag(Optional(id))
+                            }
+                        }.frame(maxWidth: 240)
+                        Button("撤销标签修改") { coordinator.undoSpeakerEdit() }.disabled(!coordinator.canUndoSpeakerEdit)
+                        Button("停止回听") { coordinator.stopSegmentPlayback() }
+                    }
+                }
             }
 
             if coordinator.transcriptSegments.isEmpty {
@@ -720,9 +758,11 @@ private struct TranscriptPanel: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 13) {
-                        ForEach(coordinator.transcriptSegments) { segment in
+                        ForEach(visibleSegments) { segment in
                         HStack(alignment: .top, spacing: 12) {
-                            Text(DurationFormatter.string(from: segment.startTime))
+                            Button(DurationFormatter.string(from: segment.startTime)) { coordinator.playSegment(segment) }
+                                .buttonStyle(.plain)
+                                .disabled(!coordinator.canPlaySegment(segment))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .frame(width: 62, alignment: .leading)
@@ -737,14 +777,16 @@ private struct TranscriptPanel: View {
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(speakerColor(speakerID))
                                         .help("点击重命名这个说话人")
+                                        .disabled(!coordinator.canEditSpeakers)
                                         Text("· \(segment.source.title)")
                                             .font(.caption2)
                                             .foregroundStyle(.secondary)
                                     } else {
-                                        Text(segment.source.title)
+                                        Text(segment.unattributedSpeakerLabel)
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(segment.source == .microphone ? .orange : Color.accentColor)
                                     }
+                                    if segment.isFinal && coordinator.canEditSpeakers { speakerMenu(for: segment) }
                                 }
                                 if !segment.isFinal {
                                     Text("识别中")
@@ -793,6 +835,23 @@ private struct TranscriptPanel: View {
         } message: {
             Text("名称只保存在这条会议中，例如“王总”“产品经理”或“客户”。")
         }
+        .onChange(of: coordinator.currentSession?.id) { _, _ in speakerFilter = nil; speakerPendingRename = nil }
+        .onChange(of: coordinator.speakerIDs) { _, ids in
+            if let filter = speakerFilter, filter != "__unknown__" && !ids.contains(filter) { speakerFilter = nil }
+        }
+    }
+
+    private func speakerMenu(for segment: TranscriptSegment) -> some View {
+        Menu("纠错") {
+            Button("标为待确认") { coordinator.reassignSpeaker(segmentID: segment.id, to: nil) }
+            Button("本段改为新说话人") { coordinator.splitSpeaker(segmentID: segment.id) }
+            ForEach(coordinator.speakerIDs.filter { $0 != segment.speakerID }, id: \.self) { id in
+                Button("本段改归：\(coordinator.speakerDisplayName(for: id))") { coordinator.reassignSpeaker(segmentID: segment.id, to: id) }
+                if let current = segment.speakerID {
+                    Button("整组并入：\(coordinator.speakerDisplayName(for: id))") { coordinator.mergeSpeaker(current, into: id) }
+                }
+            }
+        }.menuStyle(.borderlessButton).fixedSize().controlSize(.small)
     }
 
     private var emptyTranscriptMessage: String {

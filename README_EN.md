@@ -1,114 +1,33 @@
 # MinuteFlow for macOS and Windows
 
-## 0.17.0 source candidate
+[简体中文](README.md) | English | [Windows](windows/README.md)
 
-The macOS candidate adds per-meeting audio retention, Markdown-first transcripts and optional transcript-only SSH delivery to an explicitly configured macOS recipient. New AI minutes and formatted drafts are disabled; existing documents remain viewable. This is source only, not a signed release. See the [changelog](CHANGELOG.md) and [setup and validation](docs/markdown-sync.md). Windows was not revalidated for this candidate. Older feature descriptions below are historical where they conflict with this note.
+MinuteFlow is a native meeting recorder and transcription app built with SwiftUI/AppKit on macOS and WPF/.NET on Windows. Recording is local. When transcription is enabled, short audio clips are sent to your configured speech-to-text service.
 
-[Simplified Chinese](README.md) | English
+> **0.17.0 (22): macOS speaker-labeling preview source.** This branch corresponds to the preview installed on the maintainer's Mac, with no private receiver defaults. It is not a new GitHub binary release. Windows source remains available, but this update's macOS features were not ported or verified on Windows. See the [changelog](CHANGELOG.md).
 
-MinuteFlow is an open-source, native macOS 14+ meeting recorder and
-transcription app. It captures system audio and microphone audio as separate
-local tracks, creates a synchronized playback file, and can send short audio
-segments to a user-configured AI service for transcription and meeting notes.
+## Record, label speaker groups, and correct a transcript
 
-## Highlights
+1. Choose separate system-audio and microphone tracks for an online call, or microphone-only recording for an in-person meeting. Dual tracks are analyzed by source and can be mixed for playback.
+2. Configure your ASR endpoint, credential, and model under AI settings. Xiaomi MiMo Token Plan can use `mimo-v2.5-asr`; compatible OpenAI audio transcription endpoints are also supported.
+3. After recording, MinuteFlow analyzes the recording **locally** and aligns anonymous speaker groups to the transcript by time. It does not need speaker labels from the ASR service.
+4. Filter by speaker, seek to a segment, rename or merge groups, reassign a segment, create a group, or undo the last label change. Manual assignments are saved in Markdown and are not silently replaced by reanalysis. Reanalysis requires available audio.
 
-- v0.13.0 pairs the existing Swift macOS app with a new WPF/.NET Windows app.
-  Both derive their release version from `version.json` and ship together only
-  after both validation jobs pass. Windows includes its runtime and provides a
-  portable package and per-user installer. This first Windows release is a
-  preview: hardware capture and long-duration real-world tests remain pending.
-- Windows uses PCM16 WAV and a ten-hour recording capacity guard. Automatic
-  meeting location is currently available on Mac only. See `windows/README.md`
-  and the platform feature matrix for the actual differences and verification.
-- v0.12.1: saved meeting titles are read-only until double-clicked. Viewing,
-  switching meetings, and quitting no longer rewrite unchanged transcripts;
-  identical transcript, summary, and formatted-document saves preserve dates.
-- v0.12.0: automatic pause after 30 minutes without audible input (60 minutes
-  or disabled in settings). Resuming requires explicit user action. This is an
-  audio-level safeguard, not speech recognition; persistent noise/music can
-  prevent activation.
-- Isolated, throttled audio meters; cached meeting paths; fewer redundant disk
-  writes; historical meetings no longer trigger full audio analysis on open.
-- Safer live-session recovery, pending-edit flush on exit, cancellation of
-  offline chunking, and chronological speaker segments across both sources.
-- Standalone regression checks: `bash scripts/check-regressions.sh`.
-- Native SwiftUI/AppKit application built with Swift 6.
-- Separate ScreenCaptureKit system-audio and AVAudioEngine microphone tracks.
-- Timeline-aware mixing with pause, resume, gap alignment, and peak protection.
-- Near-real-time transcription with voice activity detection, bounded queues,
-  retries, and recoverable pending segments.
-- Local acoustic speaker clustering and editable speaker labels.
-- Editable transcripts, normalized copies, AI-formatted documents, and meeting
-  summaries without overwriting the original recognition evidence.
-- Menu-bar recording controls, history, playback, rename, deletion, Finder
-  access, permission guidance, and recording diagnostics.
-- API credentials stored in macOS Keychain, with an explicit encrypted-file
-  fallback that requires user confirmation.
+**Eight candidate groups per track is an algorithm limit, not a verified speaker count.** Crosstalk can put one person in more than one group; overlap, short turns, or insufficient evidence may require review. Labels apply only within one meeting, without voice enrollment or cross-meeting identification. Synthetic checks cover attribution and editing behavior, not accuracy in real three-to-five-person meetings.
 
-## Privacy model
+## Storage and privacy
 
-Raw M4A recordings, metadata, transcripts, and summaries are stored locally.
-When transcription is enabled, short WAV segments are sent only to the AI
-endpoint configured by the user. When summarization is enabled, the final
-transcript text is sent to the configured text model. MinuteFlow does not ship
-with an API key and does not silently enable remote processing.
-
-## Supported AI services
-
-MinuteFlow supports Xiaomi MiMo Token Plan endpoints and services compatible
-with the OpenAI audio transcription and Chat Completions request formats. The
-ASR and text model names are configured separately because they serve different
-tasks, while the connection URL and credential can be shared.
-
-## Install
-
-Download the current macOS package from the
-[latest release](https://github.com/zznmdhz/MinuteFlow/releases/latest).
-Current preview packages use a stable local signing identity for repeatable
-testing on the maintainer's Mac; they are not Developer ID notarized for broad
-distribution. For development or independent verification, build from source.
+- Choose whether to retain audio for a new meeting before recording. With retention off, transcription must be configured and enabled. Temporary audio is cleared only after processing and verified text save meet the cleanup conditions. Incomplete audio is kept for retry unless the user explicitly waives speaker labeling and the text requirements are satisfied. Historical recordings are not automatically removed.
+- New macOS transcripts are Markdown-first, with editable text and preserved recognition evidence. Legacy JSON remains readable. Existing AI minutes and formatted drafts remain viewable; this preview does not generate new ones.
+- Optional SSH delivery is off by default. It sends only original transcript Markdown to an explicitly configured recipient, not audio, JSON, minutes, or credentials. See the [storage and sync guide](docs/markdown-sync.md). ASR audio upload is independent of this feature.
+- macOS stores credentials in encrypted local storage outside the meeting directory. The default meeting root is `~/Library/Application Support/MinuteFlow/Sessions/`.
 
 ## Build and test
 
-1. Open `MinuteFlow.xcodeproj` in Xcode.
-2. Select your development team and the **My Mac** destination.
-3. Build and run. The first recording requires microphone and screen/system
-   audio permissions.
+On macOS 14 or later, open `MinuteFlow.xcodeproj` in Xcode, select the appropriate development signing identity and **My Mac**, then build. Recording requires microphone permission; system-audio capture also needs screen and system audio recording permission. See the [signing guide](docs/macos-signing.md) for release builds.
 
-The Swift package manifest targets Swift 6.3. With a matching toolchain, run:
+Use a matching Swift toolchain for `swift test`. For synthetic storage and receiver checks without cloud services or real meeting data, run `bash scripts/check-markdown-flow.sh`. See the [Windows guide](windows/README.md) for Windows setup, storage, and checks. No new installer is attached to this source branch.
 
-```bash
-swift test
-```
+## History and contributing
 
-## Data location
-
-Meeting data is stored under:
-
-```text
-~/Library/Application Support/MinuteFlow/Sessions/
-```
-
-Unfinished transcription segments are preserved under
-`PendingTranscriptions/` so model or network failures do not destroy the
-original recording.
-
-## Contributing and security
-
-Bug reports, reproducible diagnostics, tests, and focused pull requests are
-welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes.
-Please report security-sensitive issues according to
-[SECURITY.md](SECURITY.md), without exposing credentials or private recordings
-in a public issue.
-
-## Version history
-
-The main branch contains the maintained v0.11.x line. Recovered source
-snapshots from v0.1 through v0.8.0 are available on the `legacy-history`
-branch. v0.9.0 and v0.10.0 are preserved as binary-only releases because no
-independently verifiable source snapshots were found.
-
-## License
-
-MinuteFlow is released under the [MIT License](LICENSE).
+See the [changelog](CHANGELOG.md) and `legacy-history` branch. The recovered 0.9.0 and 0.10.0 binaries do not imply their source trees were recovered. [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT License](LICENSE)

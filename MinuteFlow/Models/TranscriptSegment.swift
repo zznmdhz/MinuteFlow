@@ -24,6 +24,10 @@ enum TranscriptBoundaryReason: String, Codable, Sendable {
     case legacyUnknown
 }
 
+enum SpeakerAttribution: String, Codable, Sendable {
+    case automatic, unknown, overlap, manual
+}
+
 struct TranscriptRecognitionFragment: Codable, Equatable, Sendable {
     let id: UUID
     let startTime: TimeInterval
@@ -66,10 +70,19 @@ struct TranscriptSegment: Codable, Identifiable, Equatable, Sendable {
     /// so transcript files written by MinuteFlow 0.6 and earlier remain readable.
     var recognitionFragments: [TranscriptRecognitionFragment]?
     var boundaryReason: TranscriptBoundaryReason?
-    /// Stable local label such as "speaker-1". Display names are stored on the
-    /// meeting so users can rename speakers without rewriting transcript text.
+    /// Meeting-local label, never a person identity. Manual display names and
+    /// locks travel with their Markdown rows; old names may live in metadata.
     var speakerID: String?
     var markdownSpeakerLabel: String? = nil
+    var speakerAttribution: SpeakerAttribution? = nil
+
+    var unattributedSpeakerLabel: String {
+        switch speakerAttribution {
+        case .overlap: "重叠／待确认"
+        case .unknown, .manual: "待确认"
+        default: source.title
+        }
+    }
 
     init(
         id: UUID = UUID(),

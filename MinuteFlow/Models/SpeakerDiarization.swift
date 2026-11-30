@@ -6,6 +6,7 @@ struct SpeakerTurn: Codable, Identifiable, Equatable, Sendable {
     var endTime: TimeInterval
     var speakerID: String
     var confidence: Float
+    var source: TranscriptSource? = nil
 
     init(
         id: UUID = UUID(),

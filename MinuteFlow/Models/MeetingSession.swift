@@ -61,6 +61,7 @@ struct MeetingSession: Codable, Identifiable, Equatable, Sendable {
     /// Explicit processing outcome, not inferred from nonempty text or end timestamps.
     var transcriptionComplete: Bool? = nil
     var speakerAnalysisCompleted: Bool? = nil
+    var speakerAnalysisWaived: Bool? = nil
     var keepsAudio: Bool { retainAudio ?? true }
     let createdAt: Date
     var updatedAt: Date

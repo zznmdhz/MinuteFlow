@@ -11,6 +11,7 @@ enum TranscriptMarkdown {
         let source: TranscriptSource
         let speaker: String?
         let final: Bool
+        let attribution: SpeakerAttribution?
     }
     enum Failure: Error { case malformed }
 
@@ -24,8 +25,9 @@ enum TranscriptMarkdown {
             guard segment.startTime >= 0, segment.endTime >= segment.startTime,
                   segment.endTime < Double(Int.max / 1000) else { throw Failure.malformed }
             let meta = Segment(id: segment.id, start: segment.startTime, end: segment.endTime,
-                               source: segment.source, speaker: segment.speakerID, final: segment.isFinal)
-            let label = segment.speakerID.map { names[$0] ?? segment.markdownSpeakerLabel ?? $0 } ?? segment.source.title
+                               source: segment.source, speaker: segment.speakerID, final: segment.isFinal,
+                               attribution: segment.speakerAttribution)
+            let label = segment.speakerID.map { segment.markdownSpeakerLabel ?? names[$0] ?? $0 } ?? segment.unattributedSpeakerLabel
             let body = (segment.normalizedText ?? segment.text).replacingOccurrences(of: "\r\n", with: "\n")
                 .replacingOccurrences(of: "\r", with: "\n")
             var run = 0, maximum = 2
@@ -83,6 +85,7 @@ enum TranscriptMarkdown {
             let body = lines[cursor..<end].joined(separator: "\n")
             var segment = TranscriptSegment(id: meta.id, startTime: meta.start, endTime: meta.end,
                 text: body, source: meta.source, isFinal: meta.final, speakerID: meta.speaker)
+            segment.speakerAttribution = meta.attribution
             if meta.speaker != nil, let separator = line.range(of: " · ") {
                 segment.markdownSpeakerLabel = String(line[separator.upperBound...])
             }

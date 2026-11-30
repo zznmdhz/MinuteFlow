@@ -10,8 +10,8 @@ enum AudioSourceSelection: String, Codable, CaseIterable, Identifiable, Sendable
     var title: String {
         switch self {
         case .system: "仅系统声音"
-        case .microphone: "仅麦克风"
-        case .both: "系统声音 + 麦克风"
+        case .microphone: "线下单麦（仅麦克风）"
+        case .both: "线上双轨（系统声音 + 麦克风）"
         }
     }
 

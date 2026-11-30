@@ -1,14 +1,14 @@
 # MinuteFlow for Windows
 
-Windows 10/11 x64 桌面应用，WPF + .NET 10，音频由 WASAPI/NAudio 采集。
-与 Mac 使用相同产品版本和 GitHub Release。安装包包含运行时，不需要安装
-.NET SDK、虚拟声卡或 FFmpeg。
+[项目首页](../README.md) | [English overview](../README_EN.md) | [更新日志](../CHANGELOG.md)
+
+Windows 10/11 x64 桌面应用，WPF + .NET 10，音频由 WASAPI/NAudio 采集。预构建的 Windows 包包含运行时，不需要额外安装 .NET SDK、虚拟声卡或 FFmpeg。
+
+> **版本范围：** 仓库的 0.17.0（22）多人分段更新仅针对 macOS。本文描述保留的 Windows 实现，不表示 Windows 已获得同等的分轨分人、逐段改归、Markdown 优先持久化或 SSH 同步；本次未验证 Windows，也未发布新版安装包。
 
 ## 安装与使用
 
-1. 下载 `MinuteFlow-v0.14.0-Windows-Setup.exe` 并安装。默认仅安装到当前用户，
-   不要求管理员权限。也可解压 `MinuteFlow-v0.14.0-Windows-win-x64.zip`，
-   直接启动其中的 `MinuteFlow.exe`。
+1. 在仓库的 [Releases](https://github.com/zznmdhz/MinuteFlow/releases) 中选择实际附带 Windows 资产的版本；如果该版本没有 Windows 资产，请从源码构建。`Windows-Setup.exe` 默认仅安装到当前用户；便携 ZIP 可解压后启动 `MinuteFlow.exe`。
 2. 在「设置与检测」保存 Base URL、Token、ASR 模型、文本模型。Token 输入框
    重启后空白是正常行为，已保存的值由 Windows 当前用户 DPAPI 解密使用。
 3. 选择声音来源。系统声音来自 Windows 默认播放设备；麦克风可在设置选择。
@@ -42,9 +42,7 @@ Windows 10/11 x64 桌面应用，WPF + .NET 10，音频由 WASAPI/NAudio 采集�
 
 ## 双平台交换与差异
 
-可复制整场会议目录在两端读取。支持旧 Mac `file:` URL 重定位、相对 WAV 路径、
-小数秒 ISO8601 日期及两端混音/说话人时间轴；不得只复制元数据而遗漏音频。
-本次不提供云端同步或两台机器同时编辑同一文件夹。
+旧版交换路径是复制完整会话目录，支持旧 Mac `file:` URL 重定位、相对 WAV 路径、小数秒 ISO8601 日期及混音/说话人时间轴。不要只复制元数据而遗漏音频，也不要假设 Windows 能读新版 macOS 只含 Markdown 的同步目录；此次未验证该互通。Windows 不提供云端同步或两台机器同时编辑同一文件夹。
 
 Windows 自动地点记录尚未实现；显示「地点未记录」。设备切换后需要暂停并
 检查设备，不能承诺自动迁移到新声卡。说话人标签是本地近似声学聚类，可手工
@@ -60,6 +58,4 @@ dotnet run --project windows/tests/MinuteFlow.Core.Tests -c Release
 ./scripts/build-windows.ps1
 ```
 
-安装包构建需要 Inno Setup 6。CI 在实际 Windows 环境执行 DPAPI、文件混音、
-转写取消等行为检查，运行 WPF 窗口检查并验证安装/卸载。真实麦克风、声卡、
-蓝牙和长录音的硬件表现仍应在目标机器检查，详见独立验证记录。
+从源码构建需要 .NET 10 SDK，安装包构建另需 Inno Setup 6。Windows 检查范围见[独立验证记录](../docs/windows-independent-validation.md)。真实麦克风、声卡、蓝牙和长录音仍需在目标设备检查；本次 macOS 源码同步不是一次 Windows 验收。

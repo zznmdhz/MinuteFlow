@@ -38,7 +38,7 @@ final class SpeakerTimelineTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(pause?.trailingSilence ?? 0, 0.7)
     }
 
-    func testSpeakerTurnsSplitRecognitionTimelineAndRemoveProtocolArtifacts() {
+    func testSpeakerBoundaryDoesNotOverwriteExistingTranscriptTextOrGuessWordTiming() {
         let fragments = [
             TranscriptRecognitionFragment(
                 startTime: 0,
@@ -76,10 +76,11 @@ final class SpeakerTimelineTests: XCTestCase {
 
         let aligned = TranscriptSpeakerAligner.align(segments: [segment], with: result)
 
-        XCTAssertEqual(aligned.count, 2)
-        XCTAssertEqual(aligned.map(\.speakerID), ["speaker-1", "speaker-2"])
-        XCTAssertEqual(aligned.map(\.startTime), [0, 4])
-        XCTAssertFalse(aligned[0].text.contains("<chinese>"))
+        XCTAssertEqual(aligned.map(\.id), [segment.id])
+        XCTAssertNil(aligned.first?.speakerID)
+        XCTAssertEqual(aligned.first?.speakerAttribution, .overlap)
+        XCTAssertEqual(aligned.first?.text, segment.text)
+        XCTAssertEqual(aligned.first?.recognitionFragments, fragments)
     }
 
     func testRepositoryPersistsDiarizationAlongsideTranscript() throws {

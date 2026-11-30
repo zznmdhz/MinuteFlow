@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Combine
 import Foundation
 
@@ -76,7 +77,7 @@ final class RecordingCoordinator: ObservableObject {
     let modelSettings: ModelSettingsStore
     var isRecording: Bool { status == .recording }
     var isPaused: Bool { status == .paused }
-    var canStart: Bool { !status.isActive && !isPostTranscribing && !isAnalyzingSpeakers }
+    var canStart: Bool { !status.isActive && !isPostTranscribing }
 
     private static let sourceDefaultsKey = "defaultAudioSource"
 
@@ -106,7 +107,12 @@ final class RecordingCoordinator: ObservableObject {
     private var recordingASRHadGap = false
     private var summarySessionID: UUID?
     private var documentSessionID: UUID?
-    private var speakerAnalysisSessionID: UUID?
+    private var speakerAnalysisToken: UUID?
+    private var speakerAnalysisTask: Task<Void, Never>?
+    private var speakerPreview: (session: MeetingSession, result: SpeakerDiarizationResult, rows: [TranscriptSegment])?
+    @Published private(set) var speakerPreviewMessage: String?
+    private var speakerUndo: [TranscriptSegment]?
+    private var segmentPlayer: AVPlayer?
     private var transcriptSaveTask: Task<Void, Never>?
     private var postTranscriptionTask: Task<Void, Never>?
     private var pendingMeetingRenameTask: Task<Void, Never>?
@@ -165,6 +171,7 @@ final class RecordingCoordinator: ObservableObject {
             return
         }
 
+        leaveSpeakerAnalysis()
         status = .preparing
         userMessage = nil
         permissionIssue = nil
@@ -390,15 +397,6 @@ final class RecordingCoordinator: ObservableObject {
                     currentSession = session
                 }
 
-                transcriptionActivity = "正在检查音轨并分析说话人…"
-                session = await inspectAudioAndAnalyzeSpeakers(for: session)
-                try repository.save(session)
-                currentSession = session
-
-                session = finishAudioRetention(for: session)
-                currentSession = session
-                enqueueMeetingText(session)
-
                 status = .completed
                 if session.mixState == .ready || session.mixState == .degraded {
                     userMessage = transcriptSegments.isEmpty
@@ -419,7 +417,7 @@ final class RecordingCoordinator: ObservableObject {
                 }
                 transcriptionActivity = transcriptSegments.isEmpty
                     ? "录音完成 · 尚无逐字稿"
-                    : "转写与说话人时间轴已保存"
+                    : "逐字稿已保存"
                 if !session.keepsAudio {
                     userMessage = session.audioCleanupMessage
                     if let warning = Self.generationWarning(for: session) {
@@ -427,6 +425,8 @@ final class RecordingCoordinator: ObservableObject {
                     }
                 }
                 reloadRecentSessions()
+                if transcriptSegments.isEmpty { enqueueMeetingText(session) }
+                else { startSpeakerAnalysis(preview: false) }
 
             } catch {
                 currentSession = session
@@ -740,10 +740,6 @@ final class RecordingCoordinator: ObservableObject {
 
     func selectSession(_ session: MeetingSession) {
         commitPendingMeetingRename()
-        guard !isAnalyzingSpeakers else {
-            userMessage = "正在分析当前会议的说话人，完成后再切换会议。"
-            return
-        }
         guard !isPostTranscribing else {
             userMessage = "正在事后转写当前会议；完成或取消后再切换会议。"
             return
@@ -755,6 +751,7 @@ final class RecordingCoordinator: ObservableObject {
         transcriptSaveTask?.cancel()
         transcriptSaveTask = nil
         persistCurrentTranscript()
+        leaveSpeakerAnalysis()
         currentSession = session
         meetingTitle = session.title
         status = session.recordingStatus.isActive ? .interrupted : session.recordingStatus
@@ -779,10 +776,6 @@ final class RecordingCoordinator: ObservableObject {
 
     func prepareNewRecording() {
         commitPendingMeetingRename()
-        guard !isAnalyzingSpeakers else {
-            userMessage = "正在分析当前会议的说话人，完成后再新建录音。"
-            return
-        }
         guard !isPostTranscribing else {
             userMessage = "正在事后转写当前会议；完成或取消后再新建录音。"
             return
@@ -794,6 +787,7 @@ final class RecordingCoordinator: ObservableObject {
         transcriptSaveTask?.cancel()
         transcriptSaveTask = nil
         persistCurrentTranscript()
+        leaveSpeakerAnalysis()
         currentSession = nil
         meetingTitle = ""
         transcriptSegments = []
@@ -870,6 +864,11 @@ final class RecordingCoordinator: ObservableObject {
 
         let requestSessionID = session.id
         let fullRepair = session.transcriptionComplete == false
+        if fullRepair, protectLegacySpeakerNames(transcriptSegments, in: session).contains(where: { $0.speakerAttribution == .manual }) {
+            userMessage = "本场已有手工说话人修正。为避免用整段重转写覆盖它，保留现有逐字稿和音频。"
+            return
+        }
+        leaveSpeakerAnalysis()
         let previousSegments = transcriptSegments
         let resumeTime = fullRepair ? 0 : (transcriptSegments
             .filter { $0.isFinal && $0.source == source }
@@ -945,15 +944,13 @@ final class RecordingCoordinator: ObservableObject {
                     updated.recordingStatus = .completed
                     updated.postTranscriptionCompletedAt = Date()
                     updated.postTranscriptionCompletedDuration = updated.duration
-                    updated = await self.inspectAudioAndAnalyzeSpeakers(for: updated)
+                    updated.speakerAnalysisCompleted = false
                     try self.repository.save(updated)
-                    updated = self.finishAudioRetention(for: updated)
                     self.currentSession = updated
-                    self.enqueueMeetingText(updated)
                 }
                 self.postTranscriptionProgress = 1
                 self.postTranscriptionMessage = "整段录音转写完成"
-                self.transcriptionActivity = "事后转写与说话人时间轴已保存"
+                self.transcriptionActivity = "事后逐字稿已保存"
                 self.userMessage = self.currentSession?.keepsAudio == false
                     ? self.currentSession?.audioCleanupMessage : "事后转写结果和说话人处理状态已保存。"
                 self.reloadRecentSessions()
@@ -970,6 +967,9 @@ final class RecordingCoordinator: ObservableObject {
             }
             self.isPostTranscribing = false
             self.postTranscriptionTask = nil
+            if self.postTranscriptionProgress == 1, self.currentSession?.id == requestSessionID {
+                self.startSpeakerAnalysis(preview: false)
+            }
         }
     }
 
@@ -1043,65 +1043,198 @@ final class RecordingCoordinator: ObservableObject {
         userMessage = "已在本地完成空格、标点和断句校正，没有调用 AI。Markdown 只保存当前文字。"
     }
 
-    func analyzeCurrentMeetingSpeakers() async {
-        guard !status.isActive, !isPostTranscribing, let session = currentSession else {
-            userMessage = "请先停止并保存录音，再分析说话人。"
-            return
-        }
-        let requestSessionID = session.id
-        guard speakerAnalysisSessionID != requestSessionID else { return }
-        speakerAnalysisSessionID = requestSessionID
+    var canAnalyzeSpeakers: Bool {
+        guard !status.isActive, let session = currentSession else { return false }
+        return [session.systemAudioURL, session.microphoneAudioURL].compactMap { $0 }
+            .contains { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    var canEditSpeakers: Bool { !status.isActive && !isAnalyzingSpeakers && !isPostTranscribing && speakerPreview == nil }
+    var canUndoSpeakerEdit: Bool { canEditSpeakers && speakerUndo != nil }
+    var speakerIDs: [String] {
+        var seen = Set<String>()
+        return transcriptSegments.compactMap(\.speakerID).filter { seen.insert($0).inserted }
+    }
+
+    func startSpeakerAnalysis(preview: Bool = true) {
+        guard !status.isActive, !isPostTranscribing, !isAnalyzingSpeakers, speakerPreview == nil,
+              let session = currentSession, transcriptSegments.contains(where: \.isFinal) else { return }
+        let token = UUID()
+        speakerAnalysisToken = token
         isAnalyzingSpeakers = true
-        speakerAnalysisMessage = "正在本地分析声纹与时间轴…"
-        defer {
-            if speakerAnalysisSessionID == requestSessionID {
-                speakerAnalysisSessionID = nil
-                isAnalyzingSpeakers = false
+        speakerAnalysisMessage = "正在本机区分说话人…"
+        let rows = protectLegacySpeakerNames(transcriptSegments, in: session)
+        speakerAnalysisTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (checked, result) = try await self.analyzeTracks(session, protecting: rows)
+                guard self.speakerAnalysisToken == token, let current = self.currentSession, current.id == session.id else { return }
+                // Keep metadata changes made while audio inference was running.
+                var updated = current
+                updated.silentSources = checked.silentSources
+                let currentRows = self.protectLegacySpeakerNames(self.transcriptSegments, in: current)
+                let aligned = TranscriptSpeakerAligner.align(segments: currentRows, with: result)
+                if preview && rows.contains(where: { $0.speakerID != nil || $0.speakerAttribution != nil }) {
+                    self.speakerPreview = (updated, result, aligned)
+                    let byID = Dictionary(uniqueKeysWithValues: currentRows.map { ($0.id, $0) })
+                    let changed = aligned.filter { row in
+                        byID[row.id]?.speakerID != row.speakerID || byID[row.id]?.speakerAttribution != row.speakerAttribution
+                    }.count
+                    self.speakerPreviewMessage = "预计更新 \(changed) 段标签；人工修正和正文保持不变。"
+                    self.speakerAnalysisMessage = "已生成分析预览，尚未写入"
+                } else { self.saveSpeakerAnalysis(updated, result: result, rows: aligned) }
+            } catch {
+                guard self.speakerAnalysisToken == token else { return }
+                self.speakerAnalysisMessage = "说话人分析未完成：\(error.localizedDescription)"
+                self.enqueueMeetingText(session)
             }
-        }
-        let updated = await inspectAudioAndAnalyzeSpeakers(for: session)
-        do {
-            try repository.save(updated)
-            let updated = finishAudioRetention(for: updated)
-            enqueueMeetingText(updated)
-            if currentSession?.id == requestSessionID {
-                currentSession = updated
-                userMessage = sourceHealthWarning(for: updated)
-                    ?? "说话人时间轴已重新生成并保存在本地。"
+            if self.speakerAnalysisToken == token {
+                self.speakerAnalysisToken = nil
+                self.speakerAnalysisTask = nil
+                self.isAnalyzingSpeakers = false
             }
-            reloadRecentSessions()
-        } catch {
-            userMessage = "说话人分析结果保存失败：\(error.localizedDescription)"
         }
     }
 
-    func speakerDisplayName(for speakerID: String) -> String {
-        if let name = currentSession?.speakerNames?[speakerID], !name.isEmpty { return name }
-        guard speakerID.hasPrefix("speaker-"), let number = Int(speakerID.dropFirst(8)) else { return speakerID }
+    func cancelSpeakerAnalysis() {
+        if isAnalyzingSpeakers, let session = currentSession { enqueueMeetingText(session) }
+        speakerAnalysisToken = nil
+        speakerAnalysisTask?.cancel()
+        speakerAnalysisTask = nil
+        isAnalyzingSpeakers = false
+        speakerPreview = nil
+        speakerPreviewMessage = nil
+        speakerAnalysisMessage = "已保留现有逐字稿；可重新分析（需有音频）"
+    }
+
+    private func leaveSpeakerAnalysis() {
+        cancelSpeakerAnalysis()
+        speakerUndo = nil
+        stopSegmentPlayback()
+    }
+
+    func applySpeakerPreview() {
+        guard let preview = speakerPreview, var session = currentSession, session.id == preview.session.id else { return }
+        speakerPreview = nil
+        speakerPreviewMessage = nil
+        session.silentSources = preview.session.silentSources
+        saveSpeakerAnalysis(session, result: preview.result, rows: overlayAttributions(from: preview.rows))
+    }
+
+    private func saveSpeakerAnalysis(_ original: MeetingSession, result: SpeakerDiarizationResult, rows: [TranscriptSegment]) {
+        var session = original
+        do {
+            session.diarizationFileURL = try repository.saveDiarization(result, sessionID: session.id)
+            let hasMissingTrack = !(session.silentSources ?? []).isEmpty
+            let partial = hasMissingTrack || !rows.contains { $0.speakerID != nil }
+            session.speakerAnalysisCompleted = !partial
+            session.speakerAnalysisWaived = false
+            try saveSpeakerRows(rows, session: &session)
+            speakerTurns = result.turns
+            speakerUndo = nil
+            speakerAnalysisMessage = "\(hasMissingTrack ? "缺轨或无法分析 · " : "")本机分出 \(result.speakerCount) 组；待确认 \(rows.filter { $0.speakerID == nil }.count) 段"
+            session = finishAudioRetention(for: session)
+            currentSession = session
+            if let warning = sourceHealthWarning(for: session) { userMessage = warning }
+            reloadRecentSessions()
+        } catch {
+            speakerAnalysisMessage = "说话人结果未能完整保存；保留音频供重试"
+            userMessage = "说话人结果保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func protectLegacySpeakerNames(_ rows: [TranscriptSegment], in session: MeetingSession) -> [TranscriptSegment] {
+        rows.map { row in
+            guard row.speakerAttribution == nil, let id = row.speakerID else { return row }
+            let label = row.markdownSpeakerLabel ?? session.speakerNames?[id]
+            guard let label, label != id, label != defaultSpeakerName(id) else { return row }
+            var copy = row
+            copy.speakerAttribution = .manual
+            copy.markdownSpeakerLabel = label
+            return copy
+        }
+    }
+
+    private func defaultSpeakerName(_ id: String) -> String {
+        guard id.hasPrefix("speaker-"), let number = Int(id.dropFirst(8)) else { return id }
         return "说话人 \(number)"
     }
 
-    func renameSpeaker(_ speakerID: String, to rawName: String) {
-        guard var session = currentSession else { return }
-        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+    func speakerDisplayName(for id: String) -> String {
+        transcriptSegments.first(where: { $0.speakerID == id && $0.markdownSpeakerLabel != nil })?.markdownSpeakerLabel
+            ?? currentSession?.speakerNames?[id] ?? defaultSpeakerName(id)
+    }
+
+    func renameSpeaker(_ id: String, to rawName: String) {
+        let name = rawName.components(separatedBy: .newlines).joined(separator: " ").trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return }
-        var names = session.speakerNames ?? [:]
-        names[speakerID] = String(name.prefix(40))
-        session.speakerNames = names
-        session.updatedAt = Date()
-        do {
-            try repository.save(session)
-            currentSession = session
-            if !transcriptSegments.isEmpty {
-                session.transcriptFileURL = try repository.saveTranscript(transcriptSegments.filter(\.isFinal), sessionID: session.id)
-                try repository.save(session)
-                currentSession = session
-            }
-            enqueueMeetingText(session)
-            reloadRecentSessions()
-        } catch {
-            userMessage = "说话人名称保存失败：\(error.localizedDescription)"
+        editSpeakerRows(where: { $0.speakerID == id }, to: id, label: String(name.prefix(40)))
+    }
+
+    func reassignSpeaker(segmentID: UUID, to id: String?) {
+        editSpeakerRows(where: { $0.id == segmentID }, to: id, label: id.map { speakerDisplayName(for: $0) })
+    }
+
+    func splitSpeaker(segmentID: UUID) {
+        let id = nextSpeakerID(excluding: Set(speakerIDs))
+        editSpeakerRows(where: { $0.id == segmentID }, to: id, label: defaultSpeakerName(id))
+    }
+
+    func mergeSpeaker(_ from: String, into to: String) {
+        guard from != to else { return }
+        editSpeakerRows(where: { $0.speakerID == from || $0.speakerID == to }, to: to, label: speakerDisplayName(for: to))
+    }
+
+    func undoSpeakerEdit() {
+        guard canUndoSpeakerEdit, let rows = speakerUndo, var session = currentSession else { return }
+        do { try saveSpeakerRows(overlayAttributions(from: rows), session: &session); speakerUndo = nil }
+        catch { userMessage = "撤销失败：\(error.localizedDescription)" }
+    }
+
+    private func overlayAttributions(from prior: [TranscriptSegment]) -> [TranscriptSegment] {
+        let byID = Dictionary(uniqueKeysWithValues: prior.map { ($0.id, $0) })
+        return transcriptSegments.map { row in
+            guard let saved = byID[row.id] else { return row }
+            var copy = row
+            copy.speakerID = saved.speakerID
+            copy.speakerAttribution = saved.speakerAttribution
+            copy.markdownSpeakerLabel = saved.markdownSpeakerLabel
+            return copy
         }
+    }
+
+    private func editSpeakerRows(where selects: (TranscriptSegment) -> Bool, to id: String?, label: String?) {
+        guard canEditSpeakers, var session = currentSession else { return }
+        let before = transcriptSegments
+        let after = before.map { row in
+            guard row.isFinal, selects(row) else { return row }
+            var copy = row
+            copy.speakerID = id
+            copy.markdownSpeakerLabel = label
+            copy.speakerAttribution = .manual
+            return copy
+        }
+        guard after != before else { return }
+        do { try saveSpeakerRows(after, session: &session); speakerUndo = before }
+        catch { userMessage = "标签保存失败：\(error.localizedDescription)" }
+    }
+
+    private func saveSpeakerRows(_ rows: [TranscriptSegment], session: inout MeetingSession) throws {
+        let final = rows.filter(\.isFinal)
+        session.transcriptFileURL = try repository.saveTranscript(final, sessionID: session.id)
+        transcriptSegments = rows
+        lastPersistedSessionID = session.id
+        lastPersistedSegments = final
+        session.updatedAt = Date()
+        try repository.save(session)
+        currentSession = session
+        enqueueMeetingText(session)
+    }
+
+    private func nextSpeakerID(excluding used: Set<String>) -> String {
+        var index = 1
+        while used.contains("speaker-\(index)") { index += 1 }
+        return "speaker-\(index)"
     }
 
     func dismissMessage() {
@@ -1133,7 +1266,8 @@ final class RecordingCoordinator: ObservableObject {
             : "转写未完成，临时音频继续保留，供补全转写。"
         do {
             try repository.save(session)
-            guard session.transcriptionComplete == true, session.speakerAnalysisCompleted == true,
+            guard session.transcriptionComplete == true,
+                  session.speakerAnalysisCompleted == true || session.speakerAnalysisWaived == true,
                   !transcriptionService.hasInFlightFinalAudio else { return session }
             let saved = try repository.loadTranscript(sessionID: session.id)
             let cleaned = try AudioRetentionCleanup.removeAudio(for: session,
@@ -1151,13 +1285,29 @@ final class RecordingCoordinator: ObservableObject {
     func retryCurrentAudioProcessing() async {
         guard !status.isActive, !isPostTranscribing, !isAnalyzingSpeakers, let session = currentSession else { return }
         if session.transcriptionComplete != true { startPostRecordingTranscription(); return }
-        if session.speakerAnalysisCompleted != true { await analyzeCurrentMeetingSpeakers(); return }
+        if session.speakerAnalysisCompleted != true, session.speakerAnalysisWaived != true { startSpeakerAnalysis(); return }
         let updated = finishAudioRetention(for: session)
         currentSession = updated
         userMessage = updated.audioCleanupMessage
         reloadRecentSessions()
     }
 
+
+    var canWaiveSpeakerAnalysis: Bool {
+        guard canEditSpeakers, let session = currentSession else { return false }
+        return !session.keepsAudio && session.audioCleanupState == .pending && session.transcriptionComplete == true
+            && session.speakerAnalysisCompleted != true && transcriptSegments.contains(where: \.isFinal)
+    }
+
+    func waiveSpeakerAnalysisAndCleanUp() {
+        guard canWaiveSpeakerAnalysis, var session = currentSession else { return }
+        session.speakerAnalysisWaived = true
+        let updated = finishAudioRetention(for: session)
+        currentSession = updated
+        userMessage = updated.audioCleanupMessage
+        enqueueMeetingText(updated)
+        reloadRecentSessions()
+    }
 
     func previewHistoricalTextSync() {
         guard !status.isActive, !isPostTranscribing, !isAnalyzingSpeakers else { return }
@@ -1473,69 +1623,88 @@ final class RecordingCoordinator: ObservableObject {
         commitPendingMeetingRename()
     }
 
-    private func inspectAudioAndAnalyzeSpeakers(for original: MeetingSession) async -> MeetingSession {
+    private func analyzeTracks(_ original: MeetingSession, protecting rows: [TranscriptSegment]) async throws
+        -> (MeetingSession, SpeakerDiarizationResult) {
         var session = original
-        session.speakerAnalysisCompleted = false
-        var audible: [TranscriptSource: URL] = [:]
-        var silent: [TranscriptSource] = []
-        let rawSources: [(TranscriptSource, URL?)] = [
-            (.system, session.systemAudioURL),
-            (.microphone, session.microphoneAudioURL)
-        ]
-        for (source, optionalURL) in rawSources {
-            guard let url = optionalURL, FileManager.default.fileExists(atPath: url.path) else { continue }
-            if let report = await AudioSignalInspector.inspect(url), report.hasAudibleSignal {
-                audible[source] = url
-            } else {
-                silent.append(source)
+        let manifest = try? repository.loadMixManifest(sessionID: session.id)
+        let expected: [(TranscriptSource, URL?)] =
+            (session.sourceSelection.microphoneEnabled ? [(.microphone, session.microphoneAudioURL)] : []) +
+            (session.sourceSelection.systemAudioEnabled ? [(.system, session.systemAudioURL)] : [])
+        var missing: [TranscriptSource] = []
+        var allTurns: [SpeakerTurn] = []
+        var used = Set(rows.filter { $0.speakerAttribution == .manual }.compactMap(\.speakerID))
+        used.formUnion((session.speakerNames ?? [:]).keys.filter { id in
+            session.speakerNames?[id] != defaultSpeakerName(id)
+        })
+        for (source, input) in expected {
+            try Task.checkCancellation()
+            guard let url = input, FileManager.default.fileExists(atPath: url.path),
+                  let report = await AudioSignalInspector.inspect(url), report.hasAudibleSignal else {
+                missing.append(source)
+                continue
             }
+            do {
+                let result = try await speakerDiarizer.analyze(audioURL: url)
+                try Task.checkCancellation()
+                var ids: [String: String] = [:]
+                let track = manifest?.tracks.first(where: { $0.source == source })
+                for turn in result.turns {
+                    let id = ids[turn.speakerID] ?? nextSpeakerID(excluding: used)
+                    ids[turn.speakerID] = id
+                    used.insert(id)
+                    var raw = SpeakerTurn(startTime: turn.startTime, endTime: turn.endTime, speakerID: id, confidence: turn.confidence)
+                    raw.source = source
+                    // The existing per-source ASR uses captured-file offsets. Only
+                    // mixed ASR uses the combined playback's logical timeline.
+                    allTurns.append(raw)
+                    if let track, let rate = manifest?.timelineSampleRate, rate > 0 {
+                        for epoch in track.epochs {
+                            let start = Double(epoch.sourceStartFrame) / rate
+                            let end = start + Double(epoch.frameCount) / rate
+                            let lower = max(turn.startTime, start)
+                            let upper = min(turn.endTime, end)
+                            guard upper > lower else { continue }
+                            let offset = Double(epoch.logicalStartFrame) / rate - start
+                            var mapped = SpeakerTurn(startTime: lower + offset, endTime: upper + offset, speakerID: id, confidence: turn.confidence)
+                            mapped.source = .mixed
+                            allTurns.append(mapped)
+                        }
+                    }
+                }
+            } catch is CancellationError { throw CancellationError() }
+            catch { missing.append(source) }
         }
-        session.silentSources = silent.isEmpty ? nil : silent
+        try Task.checkCancellation()
+        guard !allTurns.isEmpty else { throw SpeakerDiarizationError.insufficientSpeech }
+        session.silentSources = missing.isEmpty ? nil : missing
+        return (session, SpeakerDiarizationResult(version: 3, generatedAt: Date(), sourceFileName: "separate-tracks",
+            method: "track-aware", speakerCount: Set(allTurns.map(\.speakerID)).count, turns: allTurns))
+    }
 
-        guard !transcriptSegments.filter(\.isFinal).isEmpty else {
-            speakerTurns = []
-            speakerAnalysisMessage = "没有逐字稿，暂不生成说话人时间轴"
-            return session
-        }
+    func canPlaySegment(_ row: TranscriptSegment) -> Bool { segmentAudioURL(row) != nil }
 
-        let analysisURL: URL?
-        if audible[.system] != nil,
-           audible[.microphone] != nil,
-           let mixed = session.mixedAudioURL,
-           FileManager.default.fileExists(atPath: mixed.path) {
-            analysisURL = mixed
-        } else {
-            analysisURL = audible[.microphone] ?? audible[.system]
-        }
-        guard let analysisURL else {
-            speakerTurns = []
-            speakerAnalysisMessage = "音轨没有足够信号，无法分析说话人"
-            return session
-        }
+    func playSegment(_ row: TranscriptSegment) {
+        guard let url = segmentAudioURL(row), row.startTime.isFinite else { return }
+        stopSegmentPlayback()
+        let player = AVPlayer(url: url)
+        segmentPlayer = player
+        player.seek(to: CMTime(seconds: max(0, row.startTime - 0.3), preferredTimescale: 600))
+        player.play()
+    }
 
-        do {
-            let result = try await speakerDiarizer.analyze(audioURL: analysisURL)
-            session.diarizationFileURL = try repository.saveDiarization(result, sessionID: session.id)
-            var names = session.speakerNames ?? [:]
-            for number in 1...max(1, result.speakerCount) {
-                let id = "speaker-\(number)"
-                if names[id] == nil { names[id] = "说话人 \(number)" }
-            }
-            session.speakerNames = names
-            let aligned = TranscriptSpeakerAligner.align(segments: transcriptSegments, with: result)
-            if !aligned.isEmpty {
-                transcriptSegments = aligned
-                session.transcriptFileURL = try repository.saveTranscript(aligned, sessionID: session.id)
-            }
-            speakerTurns = result.turns
-            session.speakerAnalysisCompleted = true
-            speakerAnalysisMessage = "已识别 \(result.speakerCount) 位说话人 · 本地分析"
-        } catch {
-            speakerTurns = []
-            speakerAnalysisMessage = "说话人分析未完成：\(error.localizedDescription)"
+    func stopSegmentPlayback() {
+        segmentPlayer?.pause()
+        segmentPlayer = nil
+    }
+
+    private func segmentAudioURL(_ row: TranscriptSegment) -> URL? {
+        guard !status.isActive, let session = currentSession else { return nil }
+        let url = switch row.source {
+        case .microphone: session.microphoneAudioURL
+        case .system: session.systemAudioURL
+        case .mixed: session.mixedAudioURL
         }
-        session.updatedAt = Date()
-        return session
+        return url.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
     }
 
     private func sourceHealthWarning(for session: MeetingSession) -> String? {

@@ -11,9 +11,12 @@ protocol SpeakerDiarizing: Sendable {
 /// account, runtime download, or enrolled voiceprint.
 struct LocalSpeakerDiarizer: SpeakerDiarizing, Sendable {
     func analyze(audioURL: URL) async throws -> SpeakerDiarizationResult {
-        try await Task.detached(priority: .utility) {
+        let work = Task.detached(priority: .utility) {
             try Self.analyzeSynchronously(audioURL: audioURL)
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: { work.cancel() }
     }
 
     private static func analyzeSynchronously(audioURL: URL) throws -> SpeakerDiarizationResult {
@@ -45,6 +48,7 @@ struct LocalSpeakerDiarizer: SpeakerDiarizing, Sendable {
         var windows: [AcousticWindow] = []
 
         while true {
+            try Task.checkCancellation()
             buffer.frameLength = 0
             do {
                 try file.read(into: buffer, frameCount: readFrames)
@@ -97,13 +101,14 @@ struct LocalSpeakerDiarizer: SpeakerDiarizing, Sendable {
         guard voiced.count >= 3 else { throw SpeakerDiarizationError.insufficientSpeech }
 
         let normalized = normalize(voiced.map(\.features))
-        let maximumClusters = min(4, max(1, voiced.count / 8))
+        let maximumClusters = min(8, max(1, voiced.count / 8))
         var best = ClusterCandidate.single(count: voiced.count, dimensions: normalized.first?.count ?? 0)
         if maximumClusters >= 2 {
             for clusterCount in 2...maximumClusters {
+                try Task.checkCancellation()
                 let candidate = kMeans(normalized, clusterCount: clusterCount)
                 let score = silhouetteScore(normalized, labels: candidate.labels, clusterCount: clusterCount)
-                    - Float(clusterCount - 1) * 0.08
+                    - Float(clusterCount - 1) * 0.035
                 guard candidate.clusterSizes.allSatisfy({ $0 >= 3 }) else { continue }
                 if score > best.score, score >= 0.12 {
                     best = ClusterCandidate(
@@ -131,7 +136,7 @@ struct LocalSpeakerDiarizer: SpeakerDiarizing, Sendable {
             version: 1,
             generatedAt: Date(),
             sourceFileName: audioURL.lastPathComponent,
-            method: "local-acoustic-v1",
+            method: "local-acoustic-v2",
             speakerCount: speakerCount,
             turns: turns
         )
@@ -282,7 +287,7 @@ struct LocalSpeakerDiarizer: SpeakerDiarizing, Sendable {
             var ownCount = 0
             var otherTotals = [Float](repeating: 0, count: clusterCount)
             var otherCounts = [Int](repeating: 0, count: clusterCount)
-            for other in points.indices where other != index {
+            for other in stride(from: (index + 1) % step, to: points.count, by: step) where other != index {
                 let distance = squaredDistance(points[index], points[other])
                 let label = labels[other]
                 if label == own {
@@ -372,7 +377,7 @@ struct LocalSpeakerDiarizer: SpeakerDiarizing, Sendable {
                 ))
             }
         }
-        for index in 1..<turns.count where turns[index].startTime < turns[index - 1].endTime {
+        for index in turns.indices.dropFirst() where turns[index].startTime < turns[index - 1].endTime {
             let boundary = (turns[index].startTime + turns[index - 1].endTime) / 2
             turns[index - 1].endTime = boundary
             turns[index].startTime = boundary
