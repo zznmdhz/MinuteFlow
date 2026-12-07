@@ -5,6 +5,58 @@ import XCTest
 
 @MainActor
 final class RecordingCoordinatorTests: XCTestCase {
+    func testRepairWritesLiveAndFinalProductsAndNamesTheSameFolder() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "MinuteFlowRepair-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let repo = LocalMeetingRepository(rootDirectory: root)
+        let defaults = UserDefaults(suiteName: "MinuteFlowRepair-\(UUID().uuidString)")!
+        let settings = ModelSettingsStore(defaults: defaults, credentialStore: CredentialStoreAdapter(
+            read: { _ in StoredCredentialResult(value: "synthetic", backend: .protectedFile) },
+            write: { _, _, _ in .protectedFile }
+        ))
+        settings.asrEnabled = false
+        settings.summaryEnabled = true
+        settings.summaryModel = "synthetic"
+        settings.automaticSummary = true
+        let asr = RemoteRealtimeTranscriptionService()
+        let coordinator = RecordingCoordinator(
+            systemAudioService: MockAudioCaptureService(name: "system"),
+            microphoneService: MockAudioCaptureService(name: "mic"), repository: repo,
+            permissionManager: AllowingPermissionManager(), modelSettings: settings,
+            transcriptionService: asr, summaryClient: RepairSummaryClient()
+        )
+        coordinator.sourceSelection = .microphone
+        coordinator.recordMeetingLocation = false
+        coordinator.saveMeetingAudio = true
+        await coordinator.startRecording()
+        let id = try XCTUnwrap(coordinator.currentSession?.id)
+        let before = repo.sessionDirectory(for: id)
+        asr.onPreview?(TranscriptSegment(startTime: 4, endTime: 5, text: "不应收录的预览", source: .microphone, isFinal: false))
+        asr.onSegment?(TranscriptSegment(startTime: 0, endTime: 3, text: "决定保留会议原件。", source: .microphone, isFinal: true))
+        func waitFor(_ predicate: () -> Bool) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            while !predicate() {
+                guard ContinuousClock.now < deadline else { throw TestError.failed }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+        }
+        try await waitFor { coordinator.summaryMarkdown?.contains("会中：决定保留会议原件") == true }
+        XCTAssertEqual(coordinator.status, .recording)
+        let draft = before.appending(path: "会议纪要-实时.md")
+        XCTAssertTrue(try String(contentsOf: draft, encoding: .utf8).contains("会中：决定保留会议原件"))
+        await coordinator.stopRecording()
+        try await waitFor { coordinator.currentSession?.title == "保留会议原件讨论" && !coordinator.isGeneratingSummary }
+        let after = repo.sessionDirectory(for: id)
+        XCTAssertNotEqual(before, after)
+        XCTAssertEqual(after.lastPathComponent, coordinator.meetingTitle)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: after.appending(path: draft.lastPathComponent).path))
+        XCTAssertTrue(try XCTUnwrap(repo.loadSummary(sessionID: id)).contains("会后：决定保留会议原件"))
+        XCTAssertFalse(try XCTUnwrap(repo.loadSummary(sessionID: id)).contains("不应收录的预览"))
+        let export = try String(contentsOf: after.appending(path: "逐字稿.md"), encoding: .utf8)
+        XCTAssertTrue(export.contains("决定保留会议原件"))
+        XCTAssertFalse(export.contains("不应收录的预览"))
+    }
+
     func testInitializationAndPassiveRefreshNeverRequestOrProbePermission() {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "MinuteFlowCoordinatorPassivePermission-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -552,6 +604,19 @@ private final class TestCredentialBox: @unchecked Sendable {
 
     func read() -> String { lock.withLock { value } }
     func write(_ newValue: String) { lock.withLock { value = newValue } }
+}
+
+private struct RepairSummaryClient: SummaryClient {
+    func summarize(title: String, segments: [TranscriptSegment], configuration: SummaryConfiguration) async throws -> String {
+        if configuration.prompt.hasPrefix("请只输出一个") { return "保留会议原件讨论" }
+        if configuration.prompt.contains("更新会中草稿") {
+            return "会中：\(segments.map(\.text).joined(separator: "\n"))"
+        }
+        guard let row = segments.first else { throw RemoteModelError.emptyResult }
+        let item = ["text": "会后：\(row.text)", "segment": row.id.uuidString, "quote": row.text]
+        let document: [String: Any] = ["overview": [item], "decisions": [], "actions": [], "topics": [], "openIssues": []]
+        return try String(decoding: JSONSerialization.data(withJSONObject: document), as: UTF8.self)
+    }
 }
 
 private struct DelayedSummaryClient: SummaryClient {

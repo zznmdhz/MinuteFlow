@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Combine
 import Foundation
+import OSLog
 
 @MainActor
 final class RecordingLevels: ObservableObject {
@@ -53,7 +54,9 @@ final class RecordingCoordinator: ObservableObject {
     @Published private(set) var transcriptSegments: [TranscriptSegment] = []
     @Published private(set) var transcriptionActivity = "未开始转写"
     @Published private(set) var summaryMarkdown: String?
-    @Published private(set) var isGeneratingSummary = false
+    @Published private var summaryJobs: Set<UUID> = []
+    var isGeneratingSummary: Bool { currentSession.map { summaryJobs.contains($0.id) } ?? false }
+    @Published private(set) var liveSummaryMessage: String?
     @Published private(set) var formattedDocumentMarkdown: String?
     @Published private(set) var isGeneratingDocument = false
     @Published private(set) var speakerTurns: [SpeakerTurn] = []
@@ -105,7 +108,10 @@ final class RecordingCoordinator: ObservableObject {
     private var transcriptionRunning = false
     private var recordingASRCoverageStartedAtZero = false
     private var recordingASRHadGap = false
-    private var summarySessionID: UUID?
+    private var liveSummaryTask: Task<Void, Never>?
+    private var liveCoveredRows: [UUID: String] = [:]
+    private var titleJobs: Set<UUID> = []
+    private var mixingJobs: Set<UUID> = []
     private var documentSessionID: UUID?
     private var speakerAnalysisToken: UUID?
     private var speakerAnalysisTask: Task<Void, Never>?
@@ -181,6 +187,10 @@ final class RecordingCoordinator: ObservableObject {
         microphoneLevel = 0
         transcriptSegments = []
         summaryMarkdown = nil
+        liveSummaryTask?.cancel()
+        liveSummaryTask = nil
+        liveCoveredRows = [:]
+        liveSummaryMessage = nil
         formattedDocumentMarkdown = nil
         speakerTurns = []
         speakerAnalysisMessage = "录音完成后分析说话人"
@@ -351,8 +361,14 @@ final class RecordingCoordinator: ObservableObject {
         currentRunStartedAt = nil
         status = .saving
         updateSessionStatus(.saving)
+        liveSummaryTask?.cancel()
+        liveSummaryTask = nil
+        transcriptSaveTask?.cancel()
+        transcriptSaveTask = nil
 
         await stopActiveServices()
+        let recordingEndedAt = Date()
+        let tailStartedAt = ContinuousClock.now
         let timelineDuration = recordingTimeline.endActivePeriod()
         if timelineDuration > 0 {
             elapsedTime = timelineDuration
@@ -362,16 +378,18 @@ final class RecordingCoordinator: ObservableObject {
         if transcriptionRunning {
             transcriptionActivity = "正在完成剩余片段…"
             let completed = await transcriptionService.finish()
-            for segment in completed where !transcriptSegments.contains(where: { $0.id == segment.id }) {
-                transcriptSegments.append(segment)
+            for segment in completed {
+                if let index = transcriptSegments.firstIndex(where: { $0.id == segment.id }) {
+                    transcriptSegments[index] = segment
+                } else { transcriptSegments.append(segment) }
             }
-            transcriptSegments.removeAll { !$0.isFinal }
-            transcriptSegments.sort { $0.startTime < $1.startTime }
             transcriptionRunning = false
         }
+        transcriptSegments.removeAll { !$0.isFinal }
+        transcriptSegments.sort { $0.startTime < $1.startTime }
 
         if var session = currentSession {
-            session.endTime = Date()
+            session.endTime = recordingEndedAt
             session.duration = elapsedTime
             session.recordingStatus = .completed
             session.transcriptionComplete = recordingASRCoverageStartedAtZero && !recordingASRHadGap
@@ -381,20 +399,33 @@ final class RecordingCoordinator: ObservableObject {
             }
             session.updatedAt = Date()
             do {
+                // Checkpoint metadata first so the repository also emits the
+                // readable, anchored export on this final write.
+                try repository.save(session)
                 if !transcriptSegments.isEmpty {
                     session.transcriptFileURL = try repository.saveTranscript(
                         transcriptSegments.sorted { $0.startTime < $1.startTime },
                         sessionID: session.id
                     )
+                    lastPersistedSessionID = session.id
+                    lastPersistedSegments = transcriptSegments.filter(\.isFinal)
                 }
                 try repository.save(session)
                 currentSession = session
+                Logger(subsystem: "com.minuteflow.app", category: "performance").info("stop-to-transcript \(String(describing: tailStartedAt.duration(to: .now)), privacy: .public)")
+                if session.sourceSelection == .both { mixingJobs.insert(session.id) }
+                scheduleMeetingTextProducts(session, rows: transcriptSegments)
 
                 if session.sourceSelection == .both {
                     transcriptionActivity = "正在生成完整回放…"
                     session = await generateCompletePlayback(for: session)
+                    if let current = currentSession, current.id == session.id {
+                        session.summaryFileURL = current.summaryFileURL
+                        session.summaryGenerationError = current.summaryGenerationError
+                    }
                     try repository.save(session)
                     currentSession = session
+                    mixingJobs.remove(session.id)
                 }
 
                 status = .completed
@@ -425,10 +456,10 @@ final class RecordingCoordinator: ObservableObject {
                     }
                 }
                 reloadRecentSessions()
-                if transcriptSegments.isEmpty { enqueueMeetingText(session) }
-                else { startSpeakerAnalysis(preview: false) }
+                if !transcriptSegments.isEmpty { startSpeakerAnalysis(preview: false) }
 
             } catch {
+                mixingJobs.remove(session.id)
                 currentSession = session
                 status = .failed
                 userMessage = "音频已停止，但会议信息保存失败：\(error.localizedDescription)"
@@ -496,12 +527,28 @@ final class RecordingCoordinator: ObservableObject {
 
     func revealTranscriptInFinder() {
         guard let id = currentSession?.id else { return }
-        revealInFinder(repository.transcriptMarkdownURL(for: id), sessionID: id)
+        let readable = repository.sessionDirectory(for: id).appending(path: "逐字稿.md")
+        revealInFinder(FileManager.default.fileExists(atPath: readable.path) ? readable : repository.transcriptMarkdownURL(for: id), sessionID: id)
     }
 
     func revealSummaryInFinder() {
         guard let id = currentSession?.id else { return }
-        revealInFinder(repository.summaryMarkdownURL(for: id), sessionID: id)
+        let final = repository.summaryMarkdownURL(for: id)
+        revealInFinder(FileManager.default.fileExists(atPath: final.path) ? final : liveSummaryURL(id), sessionID: id)
+    }
+
+    func exportMeetingDocuments() {
+        guard let session = currentSession, !status.isActive, !isPostTranscribing else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "导出"
+        guard panel.runModal() == .OK, let parent = panel.url else { return }
+        do {
+            let output = try repository.exportMeetingDocuments(session, to: parent)
+            NSWorkspace.shared.activateFileViewerSelecting([output])
+        } catch { userMessage = "未导出：\(error.localizedDescription)" }
     }
 
     func revealFormattedDocumentInFinder() {
@@ -527,6 +574,8 @@ final class RecordingCoordinator: ObservableObject {
         }
         guard var session = (currentSession?.id == sessionID ? currentSession : nil)
             ?? recentSessions.first(where: { $0.id == sessionID }) else { return }
+        guard mixingJobs.insert(sessionID).inserted else { return }
+        defer { mixingJobs.remove(sessionID) }
 
         let sourceURLs: [(TranscriptSource, URL)] = [
             session.systemAudioURL.map { (.system, $0) },
@@ -573,6 +622,10 @@ final class RecordingCoordinator: ObservableObject {
         }
         session.mixUpdatedAt = Date()
         session.updatedAt = Date()
+        if let latest = sessionForTextProduct(sessionID) {
+            session.summaryFileURL = latest.summaryFileURL
+            session.summaryGenerationError = latest.summaryGenerationError
+        }
         try? repository.save(session)
         if currentSession?.id == sessionID { currentSession = session }
         reloadRecentSessions()
@@ -616,7 +669,7 @@ final class RecordingCoordinator: ObservableObject {
             pendingMeetingRenameTask = nil
             pendingMeetingRename = nil
         }
-        guard !isPostTranscribing, !isAnalyzingSpeakers, !isGeneratingSummary, !isGeneratingDocument else {
+        guard !isPostTranscribing, !isAnalyzingSpeakers, !mixingJobs.contains(original.id) else {
             userMessage = "正在处理会议文件，请完成后再重命名，避免文件路径改变。"
             if currentSession?.id == original.id { meetingTitle = currentSession?.title ?? original.title }
             return
@@ -718,7 +771,14 @@ final class RecordingCoordinator: ObservableObject {
                     historicalTitleProgress = Double(index + 1) / Double(candidates.count)
                     continue
                 }
-                var renamed = try repository.renameSession(original, to: title)
+                guard let latest = sessionForTextProduct(original.id), latest.title == original.title,
+                      !titleJobs.contains(original.id), !mixingJobs.contains(original.id),
+                      !(currentSession?.id == original.id && (isAnalyzingSpeakers || isPostTranscribing)) else {
+                    skippedCount += 1
+                    historicalTitleProgress = Double(index + 1) / Double(candidates.count)
+                    continue
+                }
+                var renamed = try repository.renameSession(latest, to: title)
                 renamed.titleWasAutomaticallyGenerated = true
                 try repository.save(renamed)
 
@@ -762,10 +822,15 @@ final class RecordingCoordinator: ObservableObject {
         lastPersistedSessionID = session.id
         lastPersistedSegments = transcriptSegments.filter(\.isFinal)
         summaryMarkdown = try? repository.loadSummary(sessionID: session.id)
+        liveSummaryMessage = nil
+        if summaryMarkdown == nil, let draft = try? String(contentsOf: liveSummaryURL(session.id), encoding: .utf8) {
+            summaryMarkdown = draft
+            liveSummaryMessage = "会中草稿 · 最终纪要尚未生成"
+        }
         formattedDocumentMarkdown = try? repository.loadFormattedDocument(sessionID: session.id)
         if let diarization = try? repository.loadDiarization(sessionID: session.id) {
             speakerTurns = diarization.turns
-            speakerAnalysisMessage = "已识别 \(diarization.speakerCount) 位说话人 · 本地分析"
+            speakerAnalysisMessage = "本机分出 \(diarization.speakerCount) 个候选组；待确认 \(transcriptSegments.filter { $0.speakerID == nil }.count) 段"
         } else {
             speakerTurns = []
             speakerAnalysisMessage = "尚未分析说话人"
@@ -847,6 +912,7 @@ final class RecordingCoordinator: ObservableObject {
 
     func startPostRecordingTranscription() {
         guard !status.isActive, !isPostTranscribing, !isAnalyzingSpeakers else { return }
+        if let id = currentSession?.id, mixingJobs.contains(id) { return }
         guard
             modelSettings.asrIsConfigured,
             let endpoint = modelSettings.resolvedASREndpoint
@@ -947,6 +1013,10 @@ final class RecordingCoordinator: ObservableObject {
                     updated.speakerAnalysisCompleted = false
                     try self.repository.save(updated)
                     self.currentSession = updated
+                    self.lastPersistedSessionID = updated.id
+                    self.lastPersistedSegments = self.transcriptSegments.filter(\.isFinal)
+                    self.enqueueMeetingText(updated)
+                    self.scheduleMeetingTextProducts(updated, rows: self.transcriptSegments)
                 }
                 self.postTranscriptionProgress = 1
                 self.postTranscriptionMessage = "整段录音转写完成"
@@ -978,7 +1048,8 @@ final class RecordingCoordinator: ObservableObject {
     }
 
     func deleteSession(_ session: MeetingSession) {
-        guard !isPostTranscribing, !isAnalyzingSpeakers, !isGeneratingSummary, !isGeneratingDocument,
+        guard !isPostTranscribing, !isAnalyzingSpeakers, !summaryJobs.contains(session.id),
+              !titleJobs.contains(session.id), !mixingJobs.contains(session.id),
               !isOrganizingHistoricalTitles else {
             userMessage = "正在处理会议文件，请完成或取消任务后再删除。"
             return
@@ -1007,7 +1078,122 @@ final class RecordingCoordinator: ObservableObject {
     }
 
     func generateSummary() async {
-        userMessage = "不再生成 AI 会议纪要；已有纪要仅供查看。"
+        guard !status.isActive, !isPostTranscribing, let session = currentSession else { return }
+        await saveFinalSummary(session, rows: transcriptSegments)
+    }
+
+    private func liveSummaryURL(_ id: UUID) -> URL {
+        repository.sessionDirectory(for: id).appending(path: "会议纪要-实时.md")
+    }
+
+    private func summaryConfiguration(prompt: String) -> SummaryConfiguration? {
+        guard modelSettings.summaryIsConfigured, let endpoint = modelSettings.resolvedSummaryEndpoint else { return nil }
+        return SummaryConfiguration(endpoint: endpoint, model: modelSettings.summaryModel,
+                                    apiKey: modelSettings.activeAPIKey, prompt: prompt)
+    }
+
+    private func scheduleLiveSummary() {
+        guard (status == .recording || status == .paused), modelSettings.automaticSummary,
+              modelSettings.summaryIsConfigured, let session = currentSession, liveSummaryTask == nil else { return }
+        let id = session.id
+        liveSummaryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var attempted: [UUID: String] = [:]
+            defer {
+                if !Task.isCancelled {
+                    self.liveSummaryTask = nil
+                    if !attempted.isEmpty, self.transcriptSegments.contains(where: {
+                        let text = $0.normalizedText ?? $0.text
+                        return $0.isFinal && self.liveCoveredRows[$0.id] != text && attempted[$0.id] != text
+                    }) { self.scheduleLiveSummary() }
+                }
+            }
+            do {
+                guard self.currentSession?.id == id, (self.status == .recording || self.status == .paused),
+                      self.modelSettings.automaticSummary else { return }
+                let delta = self.transcriptSegments.filter { $0.isFinal && self.liveCoveredRows[$0.id] != ($0.normalizedText ?? $0.text) }
+                guard !delta.isEmpty else { return }
+                if !self.liveCoveredRows.isEmpty { try await Task.sleep(for: .seconds(10)) }
+                guard self.currentSession?.id == id, self.status == .recording || self.status == .paused else { return }
+                let current = self.transcriptSegments.filter { $0.isFinal && self.liveCoveredRows[$0.id] != ($0.normalizedText ?? $0.text) }
+                guard !current.isEmpty else { return }
+                let prompt = "更新会中草稿：仅用本批新增发言，以简短列表写新增议题、决定或待确认事项。不要重写之前的草稿或编造。"
+                guard let config = self.summaryConfiguration(prompt: prompt) else { return }
+                for row in current { attempted[row.id] = row.normalizedText ?? row.text }
+                self.liveSummaryMessage = "正在更新会中纪要…"
+                let fragment = try await self.summaryClient.summarize(title: session.title, segments: current, configuration: config)
+                try Task.checkCancellation()
+                guard self.currentSession?.id == id, (self.status == .recording || self.status == .paused) else { return }
+                let url = self.liveSummaryURL(id)
+                guard url.resolvingSymlinksInPath().path == url.standardizedFileURL.path else { throw AudioRetentionCleanup.Failure.unsafePath }
+                let through = DurationFormatter.string(from: self.transcriptSegments.filter { attempted[$0.id] != nil || self.liveCoveredRows[$0.id] != nil }.map(\.endTime).max() ?? 0)
+                let block = "### 处理到 \(through)（不表示前段无缺口）\n\n\(fragment)"
+                let markdown = [self.summaryMarkdown, block].compactMap { $0 }.joined(separator: "\n\n")
+                try Data(("# 会中纪要（草稿）\n\n" + markdown + "\n").utf8).write(to: url, options: .atomic)
+                self.summaryMarkdown = markdown
+                self.liveCoveredRows.merge(attempted) { _, new in new }
+                self.liveSummaryMessage = "会中草稿 · 会后另存最终纪要"
+            } catch is CancellationError { return }
+            catch {
+                if !Task.isCancelled, self.currentSession?.id == id {
+                    self.liveSummaryMessage = "会中纪要未更新：\(self.safeGenerationError(error))"
+                }
+            }
+        }
+    }
+
+    private func sessionForTextProduct(_ id: UUID) -> MeetingSession? {
+        if let currentSession, currentSession.id == id { return currentSession }
+        return recentSessions.first { $0.id == id }
+    }
+
+    private func saveFinalSummary(_ original: MeetingSession, rows: [TranscriptSegment]) async {
+        let final = rows.filter(\.isFinal)
+        guard !final.isEmpty, !summaryJobs.contains(original.id) else { return }
+        guard let config = summaryConfiguration(prompt: modelSettings.summaryPrompt + "\n\n以下为必须遵守的输出契约，其格式优先：\n" + MeetingMinutesDocument.prompt) else {
+            if currentSession?.id == original.id { userMessage = "请先在设置 → AI 服务中配置文本模型。" }
+            return
+        }
+        summaryJobs.insert(original.id)
+        defer { summaryJobs.remove(original.id) }
+        do {
+            let startedAt = ContinuousClock.now
+            let response = try await summaryClient.summarize(title: original.title, segments: final, configuration: config)
+            guard var session = sessionForTextProduct(original.id) else { return }
+            let frozen = try MeetingDocumentExport.transcriptDigest(final)
+            guard try MeetingDocumentExport.transcriptDigest(repository.loadTranscript(sessionID: original.id)) == frozen,
+                  session.transcriptionComplete == original.transcriptionComplete else { throw MeetingDocumentExport.Failure.stale }
+            let complete = session.transcriptionComplete == true
+            let parsed = try MeetingMinutesDocument.render(response, rows: final, complete: complete)
+            let result = "<!-- mf-minutes-source:\(frozen) -->\n" + parsed
+            session.summaryFileURL = try repository.saveSummary(result, sessionID: original.id)
+            session.summaryGenerationError = nil
+            try repository.save(session)
+            if currentSession?.id == original.id { currentSession = session; summaryMarkdown = parsed; liveSummaryMessage = nil }
+            enqueueMeetingText(session)
+            Logger(subsystem: "com.minuteflow.app", category: "performance").info("final-minutes \(String(describing: startedAt.duration(to: .now)), privacy: .public)")
+            reloadRecentSessions()
+        } catch {
+            guard var session = sessionForTextProduct(original.id) else { return }
+            session.summaryGenerationError = safeGenerationError(error)
+            try? repository.save(session)
+            if currentSession?.id == original.id { currentSession = session; liveSummaryMessage = Self.generationWarning(for: session) }
+        }
+    }
+
+    private func scheduleMeetingTextProducts(_ session: MeetingSession, rows: [TranscriptSegment]) {
+        guard !rows.isEmpty, modelSettings.summaryIsConfigured else { return }
+        if modelSettings.automaticSummary {
+            Task { [weak self] in await self?.saveFinalSummary(session, rows: rows) }
+        }
+        guard modelSettings.automaticMeetingTitle, session.title.hasPrefix("未命名会议 "),
+              !titleJobs.contains(session.id) else { return }
+        titleJobs.insert(session.id)
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.titleJobs.remove(session.id) }
+            await self.applyAutomaticTitleIfNeeded(to: session, rows: rows)
+        }
     }
 
     func generateFormattedDocument() async {
@@ -1126,7 +1312,7 @@ final class RecordingCoordinator: ObservableObject {
         do {
             session.diarizationFileURL = try repository.saveDiarization(result, sessionID: session.id)
             let hasMissingTrack = !(session.silentSources ?? []).isEmpty
-            let partial = hasMissingTrack || !rows.contains { $0.speakerID != nil }
+            let partial = hasMissingTrack || rows.isEmpty || rows.contains { $0.isFinal && $0.speakerID == nil }
             session.speakerAnalysisCompleted = !partial
             session.speakerAnalysisWaived = false
             try saveSpeakerRows(rows, session: &session)
@@ -1243,17 +1429,11 @@ final class RecordingCoordinator: ObservableObject {
 
     /// Read only saved text, never audio/credentials/location or private file paths.
     private func enqueueMeetingText(_ session: MeetingSession) {
-        guard !session.recordingStatus.isActive, let miniPush else { return }
+        guard !session.recordingStatus.isActive, session.transcriptionComplete == true, let miniPush else { return }
         do {
-            let url = repository.transcriptMarkdownURL(for: session.id)
-            guard FileManager.default.fileExists(atPath: url.path),
-                  url.resolvingSymlinksInPath().path == url.standardizedFileURL.path else { return }
-            let bytes = try Data(contentsOf: url)
-            let segments = try TranscriptMarkdown.decode(bytes)
-            guard segments.contains(where: { $0.isFinal && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
-                  segments.allSatisfy(\.isFinal) else { return }
+            guard let files = try repository.meetingBundle(session) else { return }
             miniPush.meetingTextSaved(id: session.id, title: session.title, date: session.startTime,
-                files: ["transcript.md": bytes], transcriptionComplete: session.transcriptionComplete == true)
+                files: files, transcriptionComplete: true)
         } catch { userMessage = "会议文字同步准备失败；本地原件保留：\(error.localizedDescription)" }
     }
 
@@ -1365,6 +1545,7 @@ final class RecordingCoordinator: ObservableObject {
                 }
                 self.transcriptSegments.sort { $0.startTime < $1.startTime }
                 self.scheduleTranscriptSave()
+                self.scheduleLiveSummary()
             }
         }
         transcriptionService.onPreview = { [weak self] preview in
@@ -1608,10 +1789,12 @@ final class RecordingCoordinator: ObservableObject {
     }
 
     private func scheduleTranscriptSave() {
-        transcriptSaveTask?.cancel()
+        guard transcriptSaveTask == nil else { return }
+        let interval = status == .recording ? 2_000 : 700
         transcriptSaveTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await Task.sleep(for: .milliseconds(interval))
             guard !Task.isCancelled else { return }
+            self?.transcriptSaveTask = nil
             self?.persistCurrentTranscript()
         }
     }
@@ -1792,15 +1975,15 @@ final class RecordingCoordinator: ObservableObject {
         }
     }
 
-    private func applyAutomaticTitleIfNeeded(to original: MeetingSession) async -> MeetingSession {
+    private func applyAutomaticTitleIfNeeded(to original: MeetingSession, rows: [TranscriptSegment]) async {
         guard
             modelSettings.automaticMeetingTitle,
             original.title.hasPrefix("未命名会议 "),
             modelSettings.summaryIsConfigured,
             let endpoint = modelSettings.resolvedSummaryEndpoint
-        else { return original }
-        let finalSegments = transcriptSegments.filter(\.isFinal)
-        guard !finalSegments.isEmpty else { return original }
+        else { return }
+        let finalSegments = rows.filter(\.isFinal)
+        guard !finalSegments.isEmpty else { return }
 
         do {
             let response = try await summaryClient.summarize(
@@ -1814,17 +1997,25 @@ final class RecordingCoordinator: ObservableObject {
                 )
             )
             guard let title = Self.cleanedAutomaticTitle(response) else { throw RemoteModelError.emptyResult }
-            var session = try repository.renameSession(original, to: title)
+            while mixingJobs.contains(original.id) || (currentSession?.id == original.id && (isAnalyzingSpeakers || isPostTranscribing)) {
+                try await Task.sleep(for: .milliseconds(150))
+            }
+            guard let latest = sessionForTextProduct(original.id), latest.title == original.title,
+                  pendingMeetingRename?.session.id != original.id else { return }
+            var session = try repository.renameSession(latest, to: title)
             session.titleWasAutomaticallyGenerated = true
             session.titleGenerationError = nil
             try repository.save(session)
-            meetingTitle = session.title
-            return session
+            if currentSession?.id == session.id { currentSession = session; meetingTitle = session.title }
+            enqueueMeetingText(session)
+            reloadRecentSessions()
+        } catch is CancellationError {
+            return
         } catch {
-            var session = original
+            guard var session = sessionForTextProduct(original.id), session.title == original.title else { return }
             session.titleGenerationError = safeGenerationError(error)
             try? repository.save(session)
-            return session
+            if currentSession?.id == original.id { currentSession = session; userMessage = Self.generationWarning(for: session) }
         }
     }
 

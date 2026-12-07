@@ -410,6 +410,10 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
     }
 
     private func submitPreview(_ accumulator: ChunkAccumulator) throws {
+        // Avoid encoding and uploading another growing audio snapshot while
+        // finalized speech is waiting for an upload slot.
+        guard !pendingUploads.contains(where: { $0.kind == .final }),
+              !activePreviewSources.values.contains(accumulator.source) else { return }
         guard let configuration, let previewWriter = try accumulator.takePreviewWriter() else { return }
         let duration = previewWriter.duration
         previewWriter.close()
@@ -516,6 +520,14 @@ final class RemoteRealtimeTranscriptionService: @unchecked Sendable {
         group.enqueuedSequences.insert(sequence)
         if isTerminal { group.terminalSequence = sequence }
         recognitionGroups[groupID] = group
+        // The final request supersedes the preview for this source. Keep its
+        // last displayed text up, but free its request and queue entry.
+        let superseded = pendingUploads.filter { $0.kind == .preview && $0.source == job.source }
+        pendingUploads.removeAll { $0.kind == .preview && $0.source == job.source }
+        superseded.forEach { try? FileManager.default.removeItem(at: $0.url) }
+        for (id, source) in activePreviewSources where source == job.source {
+            activeUploads[id]?.cancel()
+        }
         guard pendingUploads.count < maximumPendingUploads else {
             preserveFailedChunk(job, reason: "等待队列达到上限")
             markJobComplete(job, result: .failure(ASRQueueError.backlogLimitReached))
@@ -932,7 +944,9 @@ private final class ChunkAccumulator: @unchecked Sendable {
     }
 
     func takePreviewWriter() throws -> WAVChunkWriter? {
-        nextPreviewAt = activeDuration + 1.5
+        // The first request still starts at 1.2s and streams its response. Later
+        // snapshots resend the prefix, so space them farther apart as it grows.
+        nextPreviewAt = activeDuration + max(2.5, activeDuration * 0.65)
         return try previewWriter?.snapshot()
     }
 

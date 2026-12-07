@@ -56,7 +56,7 @@ struct SSHMiniPushTransport: MiniPushTransport {
 
     func deliver(_ job: MiniPushJob, to destination: MiniPushDestination) async throws -> String {
         guard destination.isValid else { throw MiniPushError.invalidDestination }
-        guard job.isMarkdownOnly, job.destination == destination else { throw MiniPushError.invalidDestination }
+        guard job.canDeliver(to: destination) else { throw MiniPushError.invalidDestination }
         let arguments = [
             "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no",

@@ -78,8 +78,8 @@ struct TranscriptSegment: Codable, Identifiable, Equatable, Sendable {
 
     var unattributedSpeakerLabel: String {
         switch speakerAttribution {
-        case .overlap: "重叠／待确认"
-        case .unknown, .manual: "待确认"
+        case .overlap: "\(source.title) · 重叠／待确认"
+        case .unknown, .manual: "\(source.title) · 说话人待确认"
         default: source.title
         }
     }

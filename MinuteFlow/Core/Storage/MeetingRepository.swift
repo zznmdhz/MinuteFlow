@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 protocol MeetingRepository {
     func createSession(title: String, sourceSelection: AudioSourceSelection) throws -> MeetingSession
@@ -26,12 +27,113 @@ protocol MeetingRepository {
     func loadMixManifest(sessionID: UUID) throws -> AudioMixTimelineManifest?
 }
 
+enum MeetingDocumentExport {
+    enum Failure: LocalizedError {
+        case missing, stale
+        var errorDescription: String? {
+            switch self {
+            case .missing: "会后纪要或逐字稿还没有生成。"
+            case .stale: "逐字稿已更新，请重新生成会后纪要。"
+            }
+        }
+    }
+
+    struct Row: Encodable {
+        let id: UUID
+        let startTime: Double
+        let endTime: Double
+        let source: TranscriptSource
+        let text: String
+        let isFinal = true
+        init(_ s: TranscriptSegment) {
+            id = s.id
+            startTime = s.startTime
+            endTime = s.endTime
+            source = s.source
+            text = (s.normalizedText ?? s.text).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        }
+    }
+
+    struct Payload: Encodable {
+        let schema_version = 1
+        let segments: [Row]
+        let speaker_names: [String: String] = [:]
+        let transcription_complete = true
+    }
+
+    static func rows(_ segments: [TranscriptSegment]) -> [Row] {
+        segments.filter(\.isFinal).map(Row.init).sorted { ($0.startTime, $0.endTime, $0.id.uuidString) < ($1.startTime, $1.endTime, $1.id.uuidString) }
+    }
+
+    static func json<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(value)
+    }
+
+    static func transcriptDigest(_ segments: [TranscriptSegment]) throws -> String {
+        try SHA256.hash(data: json(rows(segments))).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func readable(_ segments: [TranscriptSegment], title: String) -> Data {
+        let body = rows(segments).map { row in
+            "<a id=\"s-\(row.id.uuidString.lowercased())\"></a>\n\n### \(DurationFormatter.string(from: row.startTime))\n\n\(row.text)"
+        }.joined(separator: "\n\n")
+        return Data("# \(title.components(separatedBy: .newlines).joined(separator: " ")) · 逐字稿\n\n\(body)\n".utf8)
+    }
+}
+
+extension MeetingRepository {
+    private func documentInputs(_ session: MeetingSession) throws -> ([TranscriptSegment], String)? {
+        let urls = [summaryMarkdownURL(for: session.id), transcriptMarkdownURL(for: session.id)]
+        guard urls.allSatisfy({ $0.resolvingSymlinksInPath().path == $0.standardizedFileURL.path }) else {
+            throw AudioRetentionCleanup.Failure.unsafePath
+        }
+        guard let minutes = try loadSummary(sessionID: session.id), !minutes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let rows = try loadTranscript(sessionID: session.id)
+        guard !rows.isEmpty, rows.allSatisfy(\.isFinal) else { return nil }
+        return (rows, minutes)
+    }
+
+    func meetingBundle(_ session: MeetingSession) throws -> [String: Data]? {
+        guard session.transcriptionComplete == true, let (rows, minutes) = try documentInputs(session) else { return nil }
+        let provenance = try "<!-- mf-minutes-source:\(MeetingDocumentExport.transcriptDigest(rows)) -->\n# 会议纪要\n"
+        guard minutes.hasPrefix(provenance) else { return nil }
+        return ["transcript.md": MeetingDocumentExport.readable(rows, title: session.title),
+                "transcript.json": try MeetingDocumentExport.json(MeetingDocumentExport.Payload(segments: MeetingDocumentExport.rows(rows))),
+                "minutes.md": Data(minutes.replacingOccurrences(of: "](逐字稿.md#s-", with: "](transcript.md#s-").utf8)]
+    }
+
+    func exportMeetingDocuments(_ session: MeetingSession, to parent: URL) throws -> URL {
+        guard let (rows, minutes) = try documentInputs(session) else { throw MeetingDocumentExport.Failure.missing }
+        if minutes.hasPrefix("<!-- mf-minutes-source:"),
+           try !minutes.hasPrefix("<!-- mf-minutes-source:\(MeetingDocumentExport.transcriptDigest(rows)) -->\n") {
+            throw MeetingDocumentExport.Failure.stale
+        }
+        let fm = FileManager.default
+        let stage = parent.appending(path: ".minuteflow-export-\(UUID().uuidString)")
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: stage) }
+        try MeetingDocumentExport.readable(rows, title: session.title).write(to: stage.appending(path: "逐字稿.md"), options: .atomic)
+        try Data(minutes.utf8).write(to: stage.appending(path: "会议纪要.md"), options: .atomic)
+        // Reserve suffix space even for a session directory close to the filename limit.
+        let name = String(sessionDirectory(for: session.id).lastPathComponent.prefix(50))
+        var target = parent.appending(path: "\(name) · 会议文档")
+        if fm.fileExists(atPath: target.path) {
+            target = parent.appending(path: "\(name) · 会议文档 \(UUID().uuidString.prefix(8))")
+        }
+        try fm.moveItem(at: stage, to: target)
+        return target
+    }
+}
+
 /// One meeting equals one readable, flat folder. UUID folders from earlier
 /// versions are migrated on load while hidden metadata preserves the stable ID.
 struct LocalMeetingRepository: MeetingRepository {
     private final class DirectoryIndex {
         var paths: [UUID: URL] = [:]
         var loaded: Set<UUID> = []
+        var transcriptHeaders: [UUID: MeetingSession] = [:]
     }
     private let index = DirectoryIndex()
     private static let metadataName = ".minuteflow-session.json"
@@ -113,6 +215,17 @@ struct LocalMeetingRepository: MeetingRepository {
         session.title = newDirectory.lastPathComponent
         session.updatedAt = Date()
         try writeMetadata(session, in: newDirectory)
+        // Updating a generated heading must not rebuild or drop edited rows.
+        // Older/custom headings are left alone.
+        for (name, suffix) in [("transcript.md", ""), ("逐字稿.md", " · 逐字稿")] {
+            let url = newDirectory.appending(path: name)
+            guard !url.isSymbolicLink, let bytes = try? Data(contentsOf: url) else { continue }
+            let oldHeading = Data("# \(original.title)\(suffix)\n".utf8)
+            guard bytes.starts(with: oldHeading) else { continue }
+            var updated = Data("# \(session.title)\(suffix)\n".utf8)
+            updated.append(contentsOf: bytes.dropFirst(oldHeading.count))
+            try? updated.write(to: url, options: .atomic)
+        }
         return session
     }
 
@@ -163,28 +276,38 @@ struct LocalMeetingRepository: MeetingRepository {
         try fileManager.removeItem(at: directory)
         index.paths.removeValue(forKey: id)
         index.loaded.remove(id)
+        index.transcriptHeaders.removeValue(forKey: id)
     }
 
     func saveTranscript(_ segments: [TranscriptSegment], sessionID: UUID) throws -> URL {
         let directory = sessionDirectory(for: sessionID)
-        let url = transcriptMarkdownURL(for: sessionID)
-        let session = decodeSession(in: directory)
+        let url = directory.appending(path: "transcript.md")
+        let session = index.transcriptHeaders[sessionID] ?? decodeSession(in: directory)
         let data = try TranscriptMarkdown.encode(segments, title: session?.title ?? directory.lastPathComponent,
             date: session?.startTime, names: session?.speakerNames ?? [:])
         guard !url.isSymbolicLink, url.resolvingSymlinksInPath().path == url.standardizedFileURL.path else {
             throw AudioRetentionCleanup.Failure.unsafePath
         }
-        try writeIfChanged(data, to: url)
-        guard try Data(contentsOf: url) == data else { throw TranscriptMarkdown.Failure.malformed }
+        let readable = directory.appending(path: "逐字稿.md")
+        guard !readable.isSymbolicLink, readable.resolvingSymlinksInPath().path == readable.standardizedFileURL.path else {
+            throw AudioRetentionCleanup.Failure.unsafePath
+        }
+        // This runs repeatedly while recording. Atomic writes protect readers;
+        // audio cleanup independently reads and validates the saved transcript.
+        try data.write(to: url, options: .atomic)
+        if session?.recordingStatus == .completed || session == nil {
+            try writeIfChanged(MeetingDocumentExport.readable(segments, title: session?.title ?? directory.lastPathComponent), to: readable)
+        }
         return url
     }
 
     func loadTranscript(sessionID: UUID) throws -> [TranscriptSegment] {
-        let markdown = transcriptMarkdownURL(for: sessionID)
+        let markdown = sessionDirectory(for: sessionID).appending(path: "transcript.md")
         if fileManager.fileExists(atPath: markdown.path) { return try TranscriptMarkdown.decode(Data(contentsOf: markdown)) }
         let url = sessionDirectory(for: sessionID).appending(path: "逐字稿.json")
-        guard fileManager.fileExists(atPath: url.path) else { return [] }
-        return try decoder.decode([TranscriptSegment].self, from: Data(contentsOf: url))
+        if fileManager.fileExists(atPath: url.path) { return try decoder.decode([TranscriptSegment].self, from: Data(contentsOf: url)) }
+        let legacy = transcriptMarkdownURL(for: sessionID)
+        return fileManager.fileExists(atPath: legacy.path) ? try TranscriptMarkdown.decode(Data(contentsOf: legacy)) : []
     }
 
     func saveSummary(_ markdown: String, sessionID: UUID) throws -> URL {
@@ -404,6 +527,7 @@ struct LocalMeetingRepository: MeetingRepository {
         let data = try encoder.encode(session)
         if (try? Data(contentsOf: destination)) != data { try data.write(to: destination, options: .atomic) }
         index.paths[session.id] = directory
+        index.transcriptHeaders[session.id] = session
         let legacy = directory.appending(path: Self.legacyMetadataName)
         if fileManager.fileExists(atPath: legacy.path) { try? fileManager.removeItem(at: legacy) }
     }

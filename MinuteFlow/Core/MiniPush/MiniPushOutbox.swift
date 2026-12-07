@@ -7,12 +7,14 @@ struct MiniPushDestination: Codable, Equatable, Sendable {
     var root = ""
     var expectedVolumeUUID = ""
 
+    var acceptsMeetingBundle: Bool { isValid && root.hasSuffix("/Meetings") }
+
     var isValid: Bool {
         func matches(_ value: String, _ pattern: String) -> Bool {
             value.range(of: pattern, options: .regularExpression) != nil
         }
         let parts = root.split(separator: "/", omittingEmptySubsequences: false)
-        return root.hasSuffix("/Transcripts") && !root.hasPrefix("/Volumes/Data/")
+        return (root.hasSuffix("/Meetings") || root.hasSuffix("/Transcripts")) && !root.hasPrefix("/Volumes/Data/")
             && matches(host, "\\A[A-Za-z0-9][A-Za-z0-9.-]{0,252}\\z")
             && matches(user, "\\A[A-Za-z_][A-Za-z0-9_-]{0,63}\\z")
             && root.hasPrefix("/") && parts.count > 2
@@ -47,7 +49,14 @@ struct MiniPushJob: Codable, Sendable {
     var sourceRevision: Int? = nil
     var markdownDigest: String? = nil
     var previousMarkdownDigest: String? = nil
+    // Existing parked jobs never opt in merely because their target is supported again.
+    var bundleDigest: String? = nil
+    var bundleReceipt: String? = nil
+    var isMeetingBundle: Bool { bundleDigest != nil && markdown.isEmpty }
     var isMarkdownOnly: Bool { markdownDigest != nil && markdown.isEmpty }
+    func canDeliver(to target: MiniPushDestination) -> Bool {
+        destination == target && (target.acceptsMeetingBundle ? isMeetingBundle : isMarkdownOnly)
+    }
     static let allowedTextFiles: Set<String> = ["transcript.md", "transcript.json", "minutes.md"]
     var exportedFiles: [String: Data] { textFiles ?? ["minutes.md": Data(markdown.utf8)] }
     var contentHash: String { Self.hash(Data(markdown.utf8)) }
@@ -97,6 +106,7 @@ struct MiniPushJob: Codable, Sendable {
     /// SHA-256(metadata.json bytes || minutes.md bytes); Markdown's SHA stays separate.
     var revisionHash: String {
         get throws {
+            if let bundleReceipt { return bundleReceipt }
             if let markdownDigest { return markdownDigest }
             var bytes = try metadataData
             for name in exportedFiles.keys.sorted() { bytes.append(exportedFiles[name]!) }
@@ -118,7 +128,7 @@ enum MiniPushError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidDestination: "目标无效：请核实主机、用户、绝对目录及卷 UUID。"
-        case .invalidPayload: "文字快照无效：仅允许非空 UTF-8 transcript.md。"
+        case .invalidPayload: "文字快照无效：请核对正式纪要及逐字稿。"
         case .conflict: "同一 UUID 已有不同来源或不同版本；未覆盖，双方原件保留。"
         case .busy: "正在发送，请等待本批完成后更改目标。"
         case .verification: "远端校验未通过；原件保留，稍后重试。"
@@ -175,6 +185,10 @@ final class MiniPushOutbox {
 
     /// Full snapshots only. A later return to older content still gets a newer source revision.
     func enqueueText(id: UUID, title: String, date: Date, files: [String: Data], transcriptionComplete: Bool) throws {
+        if configuration.destination.acceptsMeetingBundle {
+            try enqueueBundle(id: id, title: title, date: date, files: files, transcriptionComplete: transcriptionComplete)
+            return
+        }
         guard files.count == 1, let md = files["transcript.md"], md.count <= 64 * 1024 * 1024,
               let text = String(data: md, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { throw MiniPushError.invalidPayload }
@@ -193,6 +207,31 @@ final class MiniPushOutbox {
         guard revision < Int.max else { throw MiniPushError.invalidPayload }
         job.sourceRevision = revision + 1
         job.previousMarkdownDigest = latest?.markdownDigest
+        var next = state
+        next.jobs.append(job)
+        try persist(next)
+    }
+
+    private func enqueueBundle(id: UUID, title: String, date: Date, files: [String: Data], transcriptionComplete: Bool) throws {
+        guard Set(files.keys) == MiniPushJob.allowedTextFiles, transcriptionComplete,
+              let md = files["transcript.md"], let json = files["transcript.json"], let minutes = files["minutes.md"],
+              md.count <= 64 * 1024 * 1024, json.count <= 8 * 1024 * 1024, minutes.count <= 2 * 1024 * 1024,
+              [md, minutes].allSatisfy({ String(data: $0, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }),
+              (try? JSONSerialization.jsonObject(with: json)) is [String: Any] else { throw MiniPushError.invalidPayload }
+        var job = MiniPushJob(id: id, title: title, date: date, markdown: "")
+        job.destination = configuration.destination
+        job.sourceDevice = state.sourceDevice
+        job.transcriptionComplete = transcriptionComplete
+        job.textFiles = files
+        let prior = state.jobs.filter { $0.id == id && $0.sourceDevice == state.sourceDevice && $0.destination == job.destination && !$0.isMarkdownOnly }
+        let latest = prior.max { ($0.sourceRevision ?? 0) < ($1.sourceRevision ?? 0) }
+        job.generatedAt = date
+        job.bundleDigest = MiniPushJob.hash(try job.metadataData)
+        if latest?.bundleDigest == job.bundleDigest { return }
+        let revision = latest?.sourceRevision ?? 0
+        guard revision < Int.max else { throw MiniPushError.invalidPayload }
+        job.generatedAt = Date()
+        job.sourceRevision = revision + 1
         var next = state
         next.jobs.append(job)
         try persist(next)
@@ -231,7 +270,7 @@ final class MiniPushOutbox {
         var firstForMeeting = Set<UUID>()
         let candidates = state.jobs.indices.filter {
             let job = state.jobs[$0]
-            return job.isMarkdownOnly && job.destination == destination && job.deliveredAt == nil
+            return job.canDeliver(to: destination) && job.deliveredAt == nil
                 && firstForMeeting.insert(job.id).inserted && (job.nextAttemptAt ?? .distantPast) <= now
         }.prefix(3)
         for index in candidates {
@@ -245,6 +284,7 @@ final class MiniPushOutbox {
                 next = state
                 next.jobs[index].deliveredAt = now
                 next.jobs[index].lastError = nil
+                if job.isMeetingBundle { next.jobs[index].bundleReceipt = receipt }
                 next.jobs[index].textFiles = nil  // receipts are hashes, never a persistent second body
             } catch {
                 next = state

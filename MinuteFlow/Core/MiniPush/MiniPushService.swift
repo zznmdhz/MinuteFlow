@@ -66,6 +66,13 @@ final class MiniPushService: ObservableObject, MeetingMinutesEnqueuing {
 
     func meetingTextSaved(id: UUID, title: String, date: Date, files: [String: Data], transcriptionComplete: Bool) {
         guard let outbox else { refresh(); return }
+        guard outbox.configuration.destination.acceptsMeetingBundle else {
+            if outbox.configuration.approved {
+                localError = "正式纪要未入队：当前不是已核实的 Meetings 目标；本地原件保留。"
+            }
+            refresh()
+            return
+        }
         do {
             try outbox.enqueueText(id: id, title: title, date: date, files: files, transcriptionComplete: transcriptionComplete)
             localError = nil
@@ -115,9 +122,10 @@ final class MiniPushService: ObservableObject, MeetingMinutesEnqueuing {
         pendingCount = pending.count
         deliveredCount = outbox.jobs.count - pending.count
         lastSuccessAt = outbox.jobs.filter { $0.destination == configuration.destination }.compactMap(\.deliveredAt).max()
-        parkedCount = pending.filter { !$0.isMarkdownOnly || $0.destination != configuration.destination }.count
+        parkedCount = pending.filter { !$0.canDeliver(to: configuration.destination) }.count
         if let error = localError ?? outbox.storageError { statusText = error }
         else if !configuration.destination.isValid { statusText = "目标无效或已停用：未发送任何内容；请保存并重新确认 S500 目标，旧目标任务保持原绑定。" }
+        else if !configuration.destination.acceptsMeetingBundle { statusText = "Transcripts 仅重试旧逐字稿队列；正式纪要需要已核实的 Meetings 目标。" }
         else if !configuration.enabled { statusText = "已暂停 · 待发送 \(pendingCount) 个修订；不会发送，需确认目标并启用" }
         else if isSending { statusText = "正在检查已确认目标的待发送修订…" }
         else if let error = pending.last(where: { $0.destination == configuration.destination })?.lastError { statusText = error }

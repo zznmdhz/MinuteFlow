@@ -13,15 +13,19 @@ enum TranscriptSpeakerAligner {
             guard segment.speakerAttribution != .manual else { return segment }
             var copy = segment
             var overlaps: [String: Double] = [:]
+            var credible: [String: Double] = [:]
             let duration = segment.endTime - segment.startTime
             for turn in eligible.prefix(while: { $0.startTime < segment.endTime }) {
                 guard turn.source == nil || segment.source == turn.source else { continue }
                 let length = min(segment.endTime, turn.endTime) - max(segment.startTime, turn.startTime)
-                if length > 0 { overlaps[turn.speakerID, default: 0] += length }
+                if length > 0 {
+                    overlaps[turn.speakerID, default: 0] += length
+                    if turn.confidence >= 0.60 { credible[turn.speakerID, default: 0] += length }
+                }
             }
             let meaningful = overlaps.filter { $0.value >= min(0.2, duration * 0.25) }
             let speaker = meaningful.count == 1 ? meaningful.first : nil
-            copy.speakerID = speaker.flatMap { $0.value >= duration * 0.55 ? $0.key : nil }
+            copy.speakerID = speaker.flatMap { (credible[$0.key] ?? 0) >= duration * 0.55 ? $0.key : nil }
             copy.markdownSpeakerLabel = copy.speakerID.flatMap { id in
                 Int(id.dropFirst(8)).map { "说话人 \($0)" }
             }

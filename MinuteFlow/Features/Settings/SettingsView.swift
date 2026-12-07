@@ -185,13 +185,15 @@ struct SettingsView: View {
                 }
             }
 
-            Section("历史会议标题整理（可选）") {
+            Section("会议纪要与命名") {
                 Toggle("启用文本模型", isOn: $models.summaryEnabled)
                 if models.summaryEnabled {
                     TextField("总结模型", text: $models.summaryModel, prompt: Text("填写当前套餐支持的文本模型"))
 
 
-                    Text("仅供手动整理历史会议标题。新版不生成纪要或 AI 排版文稿。")
+                    Toggle("自动生成会中与会后纪要", isOn: $models.automaticSummary)
+                    Toggle("根据内容自动命名", isOn: $models.automaticMeetingTitle)
+                    Text("纪要与命名使用已配置的文本模型；会中纪要只发送已定稿的文字，不发送音频。手工命名不会被替换。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

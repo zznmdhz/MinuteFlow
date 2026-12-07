@@ -21,7 +21,7 @@ struct MiniPushSettingsView: View {
                 if let success = service.lastSuccessAt {
                     LabeledContent("此目标最近校验成功", value: success.formatted(date: .abbreviated, time: .standard))
                 } else { Text("此目标尚无校验成功记录").font(.caption) }
-                Text("只同步原始 Markdown 字节到 <UUID>/transcript.md，不发送音频、逐字稿 JSON 或纪要。应用关闭时不发送；开启后定期重试。历史会议不自动补传。")
+                Text("同步正式纪要与完整逐字稿，不发送会中草稿、音频或位置。应用开启时定期重试。历史会议不自动补传。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -30,7 +30,7 @@ struct MiniPushSettingsView: View {
                 TextField("SSH 用户", text: $draft.user)
                 TextField("远端绝对目录", text: $draft.root)
                 TextField("目标卷 UUID", text: $draft.expectedVolumeUUID)
-                Text("仅接受已存在的 Transcripts 目录、正确的外置卷 UUID、免交互 SSH 和已信任主机。卷未挂载或不符时不发送。")
+                Text("正式纪要要求已存在的 Meetings 目录、正确的外置卷 UUID、免交互 SSH 和已信任主机。Transcripts 仅兼容旧逐字稿队列。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button("保存目标并暂停同步") { service.saveDestination(draft) }
@@ -61,7 +61,7 @@ struct MiniPushSettingsView: View {
             Button("确认并启用") { service.approveAndEnable(bindUnassigned: false) }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将向 \(draft.user)@\(draft.host):\(draft.root) 同步 Markdown。旧队列不迁移；仅在远端路径及卷 UUID 已核实后确认。")
+            Text("目标：\(draft.user)@\(draft.host):\(draft.root)。旧队列不迁移；仅在远端路径及卷 UUID 已核实后确认。")
         }
     }
 }

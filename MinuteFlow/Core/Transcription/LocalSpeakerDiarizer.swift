@@ -34,8 +34,8 @@ struct LocalSpeakerDiarizer: SpeakerDiarizing, Sendable {
         let sampleRate = format.sampleRate
         let windowFrames = max(2_048, Int(sampleRate * 1.6))
         let hopFrames = max(1_024, Int(sampleRate * 0.8))
-        let analysisRate = min(sampleRate, 4_000)
-        let downsampleStride = max(1, Int(sampleRate / analysisRate))
+        let downsampleStride = max(1, Int(sampleRate / 4_000))
+        let analysisRate = sampleRate / Double(downsampleStride)
         let readFrames: AVAudioFrameCount = 32_768
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: readFrames) else {
             throw SpeakerDiarizationError.unreadableAudio
@@ -55,8 +55,10 @@ struct LocalSpeakerDiarizer: SpeakerDiarizing, Sendable {
             } catch {
                 // Some compressed AVAudioFile readers report an end-of-stream
                 // decode error after returning all usable PCM frames.
-                guard windows.isEmpty else { break }
-                throw SpeakerDiarizationError.unreadableAudio
+                guard windowStartFrame + Int64(pending.count - pendingOffset) >= file.length, !windows.isEmpty else {
+                    throw SpeakerDiarizationError.unreadableAudio
+                }
+                break
             }
             guard buffer.frameLength > 0, let channels = buffer.floatChannelData else { break }
             let channelCount = Int(format.channelCount)
@@ -89,11 +91,20 @@ struct LocalSpeakerDiarizer: SpeakerDiarizing, Sendable {
             }
         }
 
+        let remaining = pending.count - pendingOffset
+        if remaining >= Int(sampleRate * 0.4) {
+            let samples = Swift.stride(from: pendingOffset, to: pending.count, by: downsampleStride).map { pending[$0] }
+            windows.append(featureWindow(samples: samples, sampleRate: analysisRate,
+                                         duration: Double(remaining) / sampleRate, startTime: Double(windowStartFrame) / sampleRate))
+        }
         guard windows.count >= 2 else { throw SpeakerDiarizationError.insufficientSpeech }
         let orderedLevels = windows.map(\.rmsDB).sorted()
         let lowIndex = min(orderedLevels.count - 1, Int(Double(orderedLevels.count - 1) * 0.18))
         let noiseDB = orderedLevels[lowIndex]
-        let speechThresholdDB = min(-24, max(-50, noiseDB + 5))
+        // With almost continuous speech, the lower percentile is still speech,
+        // so adding 5 dB to it can discard the whole recording.
+        let upperDB = orderedLevels[Int(Double(orderedLevels.count - 1) * 0.85)]
+        let speechThresholdDB = max(-55, min(-24, noiseDB + 5, upperDB - 4))
         let voiced = windows.filter {
             $0.rmsDB >= speechThresholdDB && $0.pitchStrength >= 0.08
         }
@@ -364,7 +375,7 @@ struct LocalSpeakerDiarizer: SpeakerDiarizing, Sendable {
             let speakerID = "speaker-\(speaker + 1)"
             if var last = turns.last,
                last.speakerID == speakerID,
-               voiced[index].startTime - last.endTime <= 1.0 {
+               voiced[index].startTime - last.endTime <= 0.25 {
                 last.endTime = max(last.endTime, voiced[index].endTime)
                 last.confidence = (last.confidence + confidence) / 2
                 turns[turns.count - 1] = last

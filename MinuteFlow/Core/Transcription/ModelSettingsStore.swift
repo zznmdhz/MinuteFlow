@@ -147,7 +147,7 @@ final class ModelSettingsStore: ObservableObject {
         if migratedSummaryModel != savedSummaryModel {
             defaults.set(migratedSummaryModel, forKey: Keys.summaryModel)
         }
-        automaticSummary = defaults.bool(forKey: Keys.automaticSummary)
+        automaticSummary = defaults.object(forKey: Keys.automaticSummary) as? Bool ?? true
         automaticMeetingTitle = defaults.object(forKey: Keys.automaticMeetingTitle) as? Bool ?? true
         summaryPrompt = defaults.string(forKey: Keys.summaryPrompt)
             ?? defaults.string(forKey: LegacyKeys.summaryPrompt)

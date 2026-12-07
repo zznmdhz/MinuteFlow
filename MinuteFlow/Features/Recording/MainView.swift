@@ -255,7 +255,7 @@ private struct RecorderView: View {
                         .environmentObject(coordinator)
                 }
 
-                if coordinator.summaryMarkdown != nil {
+                if coordinator.currentSession != nil {
                     SummaryPanel()
                         .environmentObject(coordinator)
                 }
@@ -966,6 +966,7 @@ private struct FormattedDocumentPanel: View {
 
 private struct SummaryPanel: View {
     @EnvironmentObject private var coordinator: RecordingCoordinator
+    @ObservedObject private var models = DependencyContainer.shared.modelSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -973,7 +974,21 @@ private struct SummaryPanel: View {
                 Label("会议纪要", systemImage: "sparkles")
                     .font(.headline)
                 Spacer()
+                if coordinator.isGeneratingSummary {
+                    ProgressView().controlSize(.small)
+                    Text("正在生成会后纪要…").font(.caption)
+                } else if !coordinator.status.isActive, coordinator.transcriptSegments.contains(where: \.isFinal) {
+                    Button("生成会后纪要") { Task { await coordinator.generateSummary() } }
+                        .disabled(!models.summaryIsConfigured || coordinator.isPostTranscribing)
+                }
                 if coordinator.summaryMarkdown != nil {
+                    if !coordinator.status.isActive {
+                        Button("导出纪要与逐字稿", systemImage: "square.and.arrow.up") {
+                            coordinator.exportMeetingDocuments()
+                        }
+                        .disabled(coordinator.isGeneratingSummary || coordinator.isPostTranscribing)
+                        .controlSize(.small)
+                    }
                     Button("在 Finder 中查看", systemImage: "folder") {
                         coordinator.revealSummaryInFinder()
                     }
@@ -983,6 +998,15 @@ private struct SummaryPanel: View {
 
             }
 
+            if let message = coordinator.liveSummaryMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+            } else if !models.summaryIsConfigured {
+                Text("在设置 → AI 服务中启用并配置文本模型后可生成纪要。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if coordinator.status.isActive && models.automaticSummary && coordinator.summaryMarkdown == nil {
+                Text("有定稿文字后将开始生成会中纪要。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if let summary = coordinator.summaryMarkdown {
                 Text(summary)
                     .font(.system(size: 13.5))
