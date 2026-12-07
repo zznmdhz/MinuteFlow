@@ -17,17 +17,24 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("Security"),
-                .linkedFramework("CoreLocation")
+                .linkedLibrary("sqlite3")
             ]
         ),
         .testTarget(
-            name: "MinuteFlowTests",
+            name: "MinuteFlowV2Tests",
             dependencies: ["MinuteFlow"],
-            path: "MinuteFlowTests"
+            path: "MinuteFlowV2Tests",
+            swiftSettings: [
+                .unsafeFlags([
+                    "-plugin-path",
+                    "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing"
+                ])
+            ]
         )
     ]
 )

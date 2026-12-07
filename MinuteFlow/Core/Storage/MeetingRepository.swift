@@ -22,9 +22,6 @@ protocol MeetingRepository {
     func formattedDocumentURL(for id: UUID) -> URL
     func diarizationURL(for id: UUID) -> URL
     func mixedAudioURL(for id: UUID) -> URL
-    func mixManifestURL(for id: UUID) -> URL
-    func saveMixManifest(_ manifest: AudioMixTimelineManifest, sessionID: UUID) throws -> URL
-    func loadMixManifest(sessionID: UUID) throws -> AudioMixTimelineManifest?
 }
 
 enum MeetingDocumentExport {
@@ -361,19 +358,6 @@ struct LocalMeetingRepository: MeetingRepository {
     func formattedDocumentURL(for id: UUID) -> URL { sessionDirectory(for: id).appending(path: "AI排版文稿.md") }
     func diarizationURL(for id: UUID) -> URL { sessionDirectory(for: id).appending(path: "说话人时间轴.json") }
     func mixedAudioURL(for id: UUID) -> URL { sessionDirectory(for: id).appending(path: "完整回放.m4a") }
-    func mixManifestURL(for id: UUID) -> URL { sessionDirectory(for: id).appending(path: "混音时间轴.json") }
-
-    func saveMixManifest(_ manifest: AudioMixTimelineManifest, sessionID: UUID) throws -> URL {
-        let url = mixManifestURL(for: sessionID)
-        try encoder.encode(manifest).write(to: url, options: .atomic)
-        return url
-    }
-
-    func loadMixManifest(sessionID: UUID) throws -> AudioMixTimelineManifest? {
-        let url = mixManifestURL(for: sessionID)
-        return fileManager.fileExists(atPath: url.path)
-            ? try decoder.decode(AudioMixTimelineManifest.self, from: Data(contentsOf: url)) : nil
-    }
 
     private func migrateToReadableFlatLayout(_ original: MeetingSession, from initial: URL) throws -> MeetingSession {
         var session = original

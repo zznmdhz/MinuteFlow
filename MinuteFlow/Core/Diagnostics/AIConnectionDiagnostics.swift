@@ -22,7 +22,7 @@ final class AIConnectionDiagnostics: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var lastTestDate: Date?
 
-    private let asrClient = RemoteASRClient()
+    private let asrClient = LegacyHTTPASRClient()
     private let summaryClient = RemoteSummaryClient()
 
     func testAll(settings: ModelSettingsStore) async {

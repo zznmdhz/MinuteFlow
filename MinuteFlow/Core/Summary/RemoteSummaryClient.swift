@@ -63,8 +63,13 @@ enum MeetingMinutesDocument {
             }
             return "| \(cell(text)) | \(field(value.owner)) | \(field(value.deadline)) | \(field(value.acceptance)) | \(source) |"
         }
-        let sections: [(String, [Item])] = [("会议概况", document.overview), ("已确认决策", document.decisions),
-            ("行动项", document.actions), ("分议题纪要", document.topics), ("风险与待确认", document.openIssues)]
+        let sections: [(String, [Item])] = [
+            ("会议概况", document.overview),
+            ("已确认决策", document.decisions),
+            ("行动项", document.actions),
+            ("分议题纪要", document.topics),
+            ("风险与待确认", document.openIssues)
+        ]
         var markdown = complete ? "# 会议纪要\n\n" : "# 会议纪要（部分稿 · 转写待补全）\n\n"
         for (heading, items) in sections {
             markdown += "## \(heading)\n\n"
@@ -90,14 +95,36 @@ protocol SummaryClient: Sendable {
         segments: [TranscriptSegment],
         configuration: SummaryConfiguration
     ) async throws -> String
+
+    func streamSummarize(
+        title: String,
+        segments: [TranscriptSegment],
+        configuration: SummaryConfiguration,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String
 }
 
+extension SummaryClient {
+    func streamSummarize(
+        title: String,
+        segments: [TranscriptSegment],
+        configuration: SummaryConfiguration,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
+        let full = try await summarize(title: title, segments: segments, configuration: configuration)
+        await onDelta(full)
+        return full
+    }
+}
+
+/// Summary & auto-title client reusing `CopilotStreamClient`'s ephemeral HTTP/2 SSE transport
+/// (`urlCache = nil`, `bytes.lines` `stream: true`, MiMo `thinking: disabled`).
 struct RemoteSummaryClient: SummaryClient, Sendable {
-    private let session: URLSession
+    private let streamClient: CopilotStreamClient
     private let maximumChunkCharacters: Int
 
-    init(session: URLSession = .shared, maximumChunkCharacters: Int = 24_000) {
-        self.session = session
+    init(session: URLSession? = nil, maximumChunkCharacters: Int = 24_000) {
+        self.streamClient = CopilotStreamClient(session: session)
         self.maximumChunkCharacters = max(2_000, maximumChunkCharacters)
     }
 
@@ -106,16 +133,36 @@ struct RemoteSummaryClient: SummaryClient, Sendable {
         segments: [TranscriptSegment],
         configuration: SummaryConfiguration
     ) async throws -> String {
+        try await streamSummarize(title: title, segments: segments, configuration: configuration) { _ in }
+    }
+
+    func streamSummarize(
+        title: String,
+        segments: [TranscriptSegment],
+        configuration: SummaryConfiguration,
+        onDelta: @escaping @Sendable (String) async -> Void
+    ) async throws -> String {
         guard !segments.isEmpty else { throw RemoteModelError.emptyResult }
         let lines = segments.map { segment in
-            "[\(segment.id.uuidString.lowercased())][\(Self.timestamp(segment.startTime))][\(segment.source.title)] \(segment.normalizedText ?? segment.text)"
+            let speaker = segment.markdownSpeakerLabel ?? segment.speakerID ?? segment.source.title
+            return "[\(segment.id.uuidString.lowercased())][\(Self.timestamp(segment.startTime))][\(speaker)] \(segment.normalizedText ?? segment.text)"
         }
         let chunks = Self.chunk(lines, maximumCharacters: maximumChunkCharacters)
+        let copilotConfig = CopilotConfiguration(
+            endpoint: configuration.endpoint,
+            apiKey: configuration.apiKey,
+            model: configuration.model,
+            enableMiMoDisableThinking: true
+        )
+
         if chunks.count == 1 {
-            return try await requestSummary(
+            return try await streamClient.streamChatCompletion(
                 systemPrompt: configuration.prompt,
                 userContent: "会议名称：\(title)\n\n以下是会议逐字稿：\n\n\(chunks[0])",
-                configuration: configuration
+                configuration: copilotConfig,
+                maxTokens: 2_048,
+                temperature: 0.2,
+                onDelta: onDelta
             )
         }
 
@@ -127,9 +174,12 @@ struct RemoteSummaryClient: SummaryClient, Sendable {
                 while next < chunks.count && inFlight < 2 {
                     let index = next
                     group.addTask {
-                        let partial = try await requestSummary(
-                            systemPrompt: "你正在处理长会议的第 \(index + 1)/\(chunks.count) 段。提取议题、事实、决定、行动项、风险、改口和撤回。不把讨论变成交办。保留每条对应的原始片段 UUID 和逐字引文；不要改写引文。",
-                            userContent: "会议名称：\(title)\n\n本段逐字稿：\n\n\(chunks[index])", configuration: configuration
+                        let partial = try await streamClient.completeChat(
+                            systemPrompt: "你正在处理长会议的第 \(index + 1)/\(chunks.count) 段。提取议题、事实、决定、行动项、风险、改口和撤回。保留每条对应的原始片段 UUID 和逐字引文；不要改写引文。",
+                            userContent: "会议名称：\(title)\n\n本段逐字稿：\n\n\(chunks[index])",
+                            configuration: copilotConfig,
+                            maxTokens: 1_536,
+                            temperature: 0.2
                         )
                         return (index, partial)
                     }
@@ -144,47 +194,17 @@ struct RemoteSummaryClient: SummaryClient, Sendable {
             return result
         }
 
-        return try await requestSummary(
+        let merged = partials.enumerated()
+            .map { "## 阶段 \($0.offset + 1)\n\($0.element)" }
+            .joined(separator: "\n\n")
+        return try await streamClient.streamChatCompletion(
             systemPrompt: configuration.prompt,
-            userContent: "会议名称：\(title)\n\n以下是按时间顺序生成的阶段摘要，请去重并生成最终会议纪要：\n\n\(partials.enumerated().map { "## 阶段 \($0.offset + 1)\n\($0.element)" }.joined(separator: "\n\n"))",
-            configuration: configuration
-        )
-    }
-
-    private func requestSummary(
-        systemPrompt: String,
-        userContent: String,
-        configuration: SummaryConfiguration
-    ) async throws -> String {
-        let payload = ChatRequest(
-            model: configuration.model,
-            messages: [
-                .init(role: "system", content: systemPrompt),
-                .init(role: "user", content: userContent)
-            ],
+            userContent: "会议名称：\(title)\n\n以下是按时间顺序生成的阶段摘要，请去重并生成最终会议纪要：\n\n\(merged)",
+            configuration: copilotConfig,
+            maxTokens: 2_048,
             temperature: 0.2,
-            stream: false,
-            thinking: MiMoThinkingConfiguration.disabledFor(endpoint: configuration.endpoint)
+            onDelta: onDelta
         )
-        var request = URLRequest(url: configuration.endpoint, timeoutInterval: 180)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        APIRequestAuthentication.apply(apiKey: configuration.apiKey, endpoint: configuration.endpoint, to: &request)
-        request.httpBody = try JSONEncoder().encode(payload)
-
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw RemoteModelError.invalidResponse
-        }
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            let raw = (try? JSONDecoder().decode(SummaryErrorEnvelope.self, from: data).error.message)
-                ?? String(String(data: data, encoding: .utf8)?.prefix(240) ?? "未知错误")
-            throw RemoteModelError.server(status: httpResponse.statusCode, message: raw)
-        }
-        let result = try JSONDecoder().decode(ChatResponse.self, from: data)
-        let markdown = result.choices.first?.message.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !markdown.isEmpty else { throw RemoteModelError.emptyResult }
-        return markdown
     }
 
     private static func chunk(_ lines: [String], maximumCharacters: Int) -> [String] {
@@ -216,40 +236,4 @@ struct RemoteSummaryClient: SummaryClient, Sendable {
         let seconds = max(0, Int(interval))
         return String(format: "%02d:%02d:%02d", seconds / 3_600, (seconds % 3_600) / 60, seconds % 60)
     }
-}
-
-private struct ChatRequest: Encodable {
-    let model: String
-    let messages: [Message]
-    let temperature: Double
-    let stream: Bool
-    let thinking: MiMoThinkingConfiguration?
-
-    struct Message: Encodable {
-        let role: String
-        let content: String
-    }
-}
-
-/// MiMo V2.6 enables deep thinking by default, unlike the retired text model.
-/// Transcription editing and summaries should return directly within the timeout.
-struct MiMoThinkingConfiguration: Encodable {
-    let type: String
-
-    static func disabledFor(endpoint: URL) -> Self? {
-        guard let host = endpoint.host?.lowercased(),
-              host == "xiaomimimo.com" || host.hasSuffix(".xiaomimimo.com") else { return nil }
-        return .init(type: "disabled")
-    }
-}
-
-private struct ChatResponse: Decodable {
-    let choices: [Choice]
-    struct Choice: Decodable { let message: Message }
-    struct Message: Decodable { let content: String }
-}
-
-private struct SummaryErrorEnvelope: Decodable {
-    let error: Detail
-    struct Detail: Decodable { let message: String }
 }

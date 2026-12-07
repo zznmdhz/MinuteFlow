@@ -16,6 +16,14 @@ final class SystemAudioCaptureService: NSObject, AudioCaptureService, @unchecked
     private var paused = false
 
     func start(outputURL: URL) async throws {
+        try await startInternal(outputURL: outputURL)
+    }
+
+    func startStreamingOnly() async throws {
+        try await startInternal(outputURL: nil)
+    }
+
+    private func startInternal(outputURL: URL?) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(
             false,
             onScreenWindowsOnly: false
@@ -45,7 +53,7 @@ final class SystemAudioCaptureService: NSObject, AudioCaptureService, @unchecked
         configuration.queueDepth = 3
         configuration.showsCursor = false
 
-        let newWriter = try AudioFileWriter(url: outputURL, channelCount: 2)
+        let newWriter: AudioFileWriter? = try outputURL.map { try AudioFileWriter(url: $0, channelCount: 2) }
         let newStream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try newStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: captureQueue)
 
@@ -100,12 +108,21 @@ extension SystemAudioCaptureService: SCStreamOutput, SCStreamDelegate {
     ) {
         guard outputType == .audio, sampleBuffer.isValid else { return }
 
-        let (shouldWrite, activeWriter) = stateLock.withLock { (!paused, writer) }
-        guard shouldWrite, let activeWriter else { return }
+        let (shouldProcess, activeWriter) = stateLock.withLock { (!paused, writer) }
+        guard shouldProcess else { return }
 
         do {
             let buffer = try sampleBuffer.makePCMBuffer()
-            let receipt = try activeWriter.write(buffer)
+            let receipt: AudioWriteReceipt
+            if let activeWriter {
+                receipt = try activeWriter.write(buffer)
+            } else {
+                receipt = AudioWriteReceipt(
+                    startFrame: 0,
+                    frameCount: Int64(buffer.frameLength),
+                    sampleRate: buffer.format.sampleRate
+                )
+            }
             onLevelUpdate?(AudioLevelMeter.normalizedLevel(for: buffer))
             let presentationSeconds = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
             let callbackTime = ProcessInfo.processInfo.systemUptime

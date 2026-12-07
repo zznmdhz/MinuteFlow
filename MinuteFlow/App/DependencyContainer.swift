@@ -18,11 +18,20 @@ final class DependencyContainer {
         modelSettings = settings
         aiDiagnostics = AIConnectionDiagnostics()
         recordingDiagnostics = RecordingDiagnosticsService(permissionManager: permissionManager)
+
+        let recorder = RecorderStore(
+            systemAudioService: AdaptiveSystemAudioCaptureService(
+                preferProcessTap: true,
+                archiveProfile: .compactSpeechMono
+            ),
+            microphoneService: MicrophoneCaptureService(archiveProfile: .compactSpeechMono),
+            permissionManager: permissionManager
+        )
+        let sqliteStore = try? SQLiteMeetingStore()
         recordingCoordinator = RecordingCoordinator(
-            systemAudioService: SystemAudioCaptureService(),
-            microphoneService: MicrophoneCaptureService(),
+            recorder: recorder,
+            sqliteStore: sqliteStore,
             repository: LocalMeetingRepository(),
-            permissionManager: permissionManager,
             modelSettings: settings,
             miniPush: push
         )

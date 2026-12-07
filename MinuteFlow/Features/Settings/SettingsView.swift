@@ -1,226 +1,413 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+// Select the SwiftUI property wrapper explicitly for CLT SDK compatibility.
+private typealias SettingsState<Value> = SwiftUI.State<Value>
 
 struct SettingsView: View {
-    @EnvironmentObject private var coordinator: RecordingCoordinator
-    @ObservedObject private var models = DependencyContainer.shared.modelSettings
+    let coordinator: RecordingCoordinator
+    @ObservedObject private var models: ModelSettingsStore
     @ObservedObject private var aiDiagnostics = DependencyContainer.shared.aiDiagnostics
     @ObservedObject private var recordingDiagnostics = DependencyContainer.shared.recordingDiagnostics
+    @SettingsState private var voiceprintActionMessage: String?
+
+    init(coordinator: RecordingCoordinator) {
+        self.coordinator = coordinator
+        self.models = coordinator.modelSettings
+    }
+
+    var body: some View {
+        SettingsTabsHost(
+            coordinator: coordinator,
+            library: coordinator.library,
+            recorder: coordinator.recorder,
+            transcript: coordinator.transcript,
+            models: models,
+            aiDiagnostics: aiDiagnostics,
+            recordingDiagnostics: recordingDiagnostics,
+            voiceprintActionMessage: $voiceprintActionMessage
+        )
+        .frame(width: 720, height: 640)
+    }
+}
+
+private struct SettingsTabsHost: View {
+    let coordinator: RecordingCoordinator
+    @Bindable var library: SessionLibraryStore
+    @Bindable var recorder: RecorderStore
+    let transcript: TranscriptStore
+    @ObservedObject var models: ModelSettingsStore
+    @ObservedObject var aiDiagnostics: AIConnectionDiagnostics
+    @ObservedObject var recordingDiagnostics: RecordingDiagnosticsService
+    @Binding var voiceprintActionMessage: String?
 
     var body: some View {
         TabView {
-            recordingSettings
-                .tabItem { Label("录音", systemImage: "waveform") }
-            aiServiceSettings
-                .tabItem { Label("AI 服务", systemImage: "cpu") }
-            diagnosticsSettings
-                .tabItem { Label("检测", systemImage: "stethoscope") }
+            UnifiedAPISettingsTab(
+                coordinator: coordinator,
+                transcript: transcript,
+                models: models,
+                aiDiagnostics: aiDiagnostics,
+                voiceprintActionMessage: $voiceprintActionMessage
+            )
+            .tabItem { Label("模型与 API", systemImage: "cpu") }
+
+            RecordingAndPrivacyTab(
+                recorder: recorder,
+                models: models
+            )
+            .tabItem { Label("录音与隐私", systemImage: "waveform") }
+
             VStack(spacing: 0) {
                 MiniPushSettingsView(service: DependencyContainer.shared.miniPush)
-                Button("预览补同步已有会议文字…") { coordinator.previewHistoricalTextSync() }
-                    .disabled(coordinator.status.isActive || coordinator.isPostTranscribing || coordinator.isAnalyzingSpeakers)
+                Button("预览补同步已有会议文字…") { library.previewHistoricalTextSync() }
+                    .disabled(recorder.isActive)
                     .padding(10)
             }
-                .tabItem { Label("同步到 Mini", systemImage: "arrow.up.doc") }
-            privacySettings
-                .tabItem { Label("隐私", systemImage: "hand.raised") }
+            .tabItem { Label("同步到 Mini", systemImage: "arrow.up.doc") }
+
+            DiagnosticsTab(
+                recorder: recorder,
+                recordingDiagnostics: recordingDiagnostics
+            )
+            .tabItem { Label("检测", systemImage: "stethoscope") }
         }
-        .frame(width: 700, height: 610)
-        .sheet(isPresented: $coordinator.historicalSyncPreviewPresented) { historicalSyncPreviewSheet }
-    }
-
-    private var historicalSyncPreviewSheet: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("补同步会议文字预览").font(.title2)
-            Text("以下 \(coordinator.historicalSyncPreview.count) 场有已保存逐字稿。只传文字和必要元数据，不调用 AI、不发送音频、不删除原件。完整性未知会明确标注。")
-            List(coordinator.historicalSyncPreview) { session in
-                VStack(alignment: .leading) {
-                    Text(session.title)
-                    Text(session.startTime.formatted()).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            HStack {
-                Button("取消", role: .cancel) { coordinator.historicalSyncPreviewPresented = false }
-                Spacer()
-                Button("确认补同步以上会议") { coordinator.confirmHistoricalTextSync() }
-                    .disabled(coordinator.historicalSyncPreview.isEmpty || !DependencyContainer.shared.miniPush.configuration.enabled)
-            }
-        }.padding(20).frame(width: 620, height: 440)
-    }
-
-    private var recordingSettings: some View {
-        Form {
-            Section("默认录音") {
-                Picker("声音来源", selection: $coordinator.sourceSelection) {
-                    ForEach(AudioSourceSelection.allCases) { source in
-                        Text(source.title).tag(source)
-                    }
-                }
-                LabeledContent("录音质量", value: "标准（AAC · 48 kHz）")
-                LabeledContent("麦克风", value: coordinator.microphoneName)
-            }
-            Section("防忘关保护") {
-                Picker("连续无有效声音时暂停", selection: $coordinator.silencePauseMinutes) {
-                    Text("30 分钟（推荐）").tag(30)
-                    Text("60 分钟").tag(60)
-                    Text("关闭").tag(0)
-                }
-                Text("根据两路音频的实际音量判断，不依赖 AI 或网络。暂停后需主动继续；背景音乐或持续噪音可能使保护不触发。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Section("音频保留") {
-                Toggle("保存会议音频", isOn: $coordinator.saveMeetingAudio)
-                    .disabled(coordinator.status.isActive)
-                Text("关闭后，音频仅临时用于转写和说话人分析，完整文字保存后清除；无法回听或重新识别。只影响新会议，不清理旧录音。异常时保留待处理音频并提示。")
-                    .font(.caption).foregroundStyle(.secondary)
-                if !coordinator.pendingAudioSessions.isEmpty {
-                    Text("待处理临时音频：\(coordinator.pendingAudioSessions.count) 场")
-                    ForEach(coordinator.pendingAudioSessions) { session in
-                        HStack {
-                            Text(session.title).lineLimit(1)
-                            Spacer()
-                            Button("查看并处理") { coordinator.selectSession(session) }
-                                .disabled(coordinator.status.isActive || coordinator.isPostTranscribing || coordinator.isAnalyzingSpeakers)
-                        }
-                    }
-                }
-            }
-            Section("文件") {
-                Toggle("记录会议开始位置", isOn: $coordinator.recordMeetingLocation)
-                Text("每场会议使用与左侧标题一致的文件夹；录音、逐字稿、纪要和 AI 文稿直接放在同一层。位置仅在本机保存，可随时关闭。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Button {
-                        Task { await coordinator.organizeHistoricalMeetingTitles() }
-                    } label: {
-                        if coordinator.isOrganizingHistoricalTitles {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("整理历史会议主题", systemImage: "sparkles")
-                        }
-                    }
-                    .disabled(
-                        coordinator.status.isActive
-                            || coordinator.isOrganizingHistoricalTitles
-                            || !models.summaryIsConfigured
-                    )
-                    Spacer()
-                    if coordinator.isOrganizingHistoricalTitles {
-                        Text("\(Int(coordinator.historicalTitleProgress * 100))%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                if !coordinator.historicalTitleMessage.isEmpty {
-                    Text(coordinator.historicalTitleMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
+        .sheet(isPresented: $library.historicalSyncPreviewPresented) {
+            HistoricalSyncPreviewSheet(library: library)
         }
-        .formStyle(.grouped)
     }
+}
 
-    private var aiServiceSettings: some View {
+// MARK: - Tab 1: Single Merged "模型与 API" Entry (3 Clear Grouped Sections + Test)
+
+private struct UnifiedAPISettingsTab: View {
+    let coordinator: RecordingCoordinator
+    let transcript: TranscriptStore
+    @ObservedObject var models: ModelSettingsStore
+    @ObservedObject var aiDiagnostics: AIConnectionDiagnostics
+    @Binding var voiceprintActionMessage: String?
+
+    var body: some View {
         Form {
-            Section("一个连接") {
-                TextField("连接名称", text: $models.connectionName, prompt: Text("例如 MiMo Token Plan"))
+            // MARK: Section 1 · 大模型与实时回复建议（副驾驶 + 纪要共用）
+            Section("1 · 大模型与实时回复建议（副驾驶 + 纪要共用）") {
+                TextField("连接名称", text: $models.connectionName, prompt: Text("例如 MiMo Token Plan / OpenAI 兼容"))
                 TextField("Base URL", text: $models.baseURL, prompt: Text("https://token-plan-cn.xiaomimimo.com/v1"))
+                    .onChange(of: models.baseURL) { _, _ in syncCopilotSettings() }
                 HStack {
                     SecureField(
-                        "API Key / Token",
+                        "主 API Key / Token",
                         text: $models.apiKey,
-                        prompt: Text(models.activeAPIKey.isEmpty ? "填写 Token" : "已保存（无需重复填写）")
+                        prompt: Text(models.activeAPIKey.isEmpty ? "填写 Token" : "已加密保存（留空保持不变）")
                     )
-                    Button("保存") { models.retrySavingCredential() }
-                        .disabled(models.credentialPersistenceState != .unsaved || models.apiKey.isEmpty)
+                    Button("保存") {
+                        models.retrySavingCredential()
+                        syncCopilotSettings()
+                    }
+                    .disabled(models.credentialPersistenceState != .unsaved || models.apiKey.isEmpty)
                     if !models.activeAPIKey.isEmpty {
-                        Button("删除", role: .destructive) { models.clearSavedCredential() }
+                        Button("删除", role: .destructive) {
+                            models.clearSavedCredential()
+                            syncCopilotSettings()
+                        }
                     }
                 }
                 CredentialPersistenceRow(state: models.credentialPersistenceState)
-                if !models.activeAPIKey.isEmpty {
-                    Text("Token 使用本机加密文件保存，不访问系统钥匙串。输入框保持空白，重启后会自动读取。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
                 if case .fallbackAvailable = models.credentialPersistenceState {
                     Button("改用本机加密文件保存") {
                         models.saveCredentialUsingProtectedFile()
+                        syncCopilotSettings()
                     }
-                    Text("此方式需要你明确选择：文件仅限当前用户读取并使用 AES-GCM 加密，但密钥隔离强度低于 macOS 钥匙串。")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
                 }
-                LabeledContent("已识别协议", value: models.detectedASRTransport.title)
+
+                Toggle("启用会后纪要与自动命名", isOn: $models.summaryEnabled)
+                TextField("主文本模型（纪要 + 副驾驶默认共用）", text: $models.summaryModel, prompt: Text("例如 mimo-v2.6-flash / qwen-plus / deepseek-chat"))
+                    .onChange(of: models.summaryModel) { _, _ in syncCopilotSettings() }
+                if models.summaryEnabled {
+                    Toggle("结束后自动生成结构化纪要", isOn: $models.automaticSummary)
+                    Toggle("根据内容自动命名会议", isOn: $models.automaticMeetingTitle)
+                    DisclosureGroup("自定义纪要提示词") {
+                        TextEditor(text: $models.summaryPrompt)
+                            .font(.caption)
+                            .frame(height: 84)
+                    }
+                }
+
+                Divider()
+
+                Toggle("启用实时回复建议（会议副驾驶）", isOn: $models.copilotEnabled)
+                    .onChange(of: models.copilotEnabled) { _, _ in syncCopilotSettings() }
+
+                if models.copilotEnabled {
+                    Toggle("单独配置副驾驶模型（默认关闭，直接复用上方主模型）", isOn: $models.copilotUseDedicatedModel)
+                        .onChange(of: models.copilotUseDedicatedModel) { _, _ in syncCopilotSettings() }
+
+                    if models.copilotUseDedicatedModel {
+                        TextField("副驾驶 Base URL", text: $models.copilotBaseURL, prompt: Text("https://api.example.com/v1"))
+                            .onChange(of: models.copilotBaseURL) { _, _ in syncCopilotSettings() }
+                        TextField("副驾驶模型（推荐超低延迟 Flash 模型）", text: $models.copilotModel, prompt: Text("例如 gemini-2.5-flash / qwen-turbo"))
+                            .onChange(of: models.copilotModel) { _, _ in syncCopilotSettings() }
+                        V2SecretFieldRow(
+                            title: "副驾驶专用 API Key",
+                            text: $models.copilotApiKey,
+                            slot: .copilotAPIKey,
+                            models: models,
+                            onChanged: syncCopilotSettings
+                        )
+                    }
+
+                    Toggle("我开口说话时自动锁卡（防页面跳动）", isOn: $models.copilotAutoFreezeOnMic)
+                        .onChange(of: models.copilotAutoFreezeOnMic) { _, _ in syncCopilotSettings() }
+                    Toggle("共享屏幕/录屏时自动隐身（NSWindow 隐身）", isOn: $models.copilotStealthMode)
+                        .onChange(of: models.copilotStealthMode) { _, _ in syncCopilotSettings() }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("会前背景 / 报价知识库文件（Markdown / TXT）")
+                                .font(.subheadline)
+                            Spacer()
+                            Button("添加文件…") { pickCopilotBriefFiles() }
+                                .controlSize(.small)
+                        }
+                        if models.copilotBriefPaths.isEmpty {
+                            Text("可挂载项目背景、产品报价表或个人笔记，供副驾驶实时引用（0 额外依赖，本机 FTS5 秒搜）。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(models.copilotBriefPaths, id: \.self) { path in
+                                HStack(spacing: 6) {
+                                    Image(systemName: "doc.text")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Text(URL(fileURLWithPath: path).lastPathComponent)
+                                        .font(.caption)
+                                        .help(path)
+                                    Spacer()
+                                    Button(role: .destructive) {
+                                        models.copilotBriefPaths.removeAll { $0 == path }
+                                        syncCopilotSettings()
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
-            Section("语音识别") {
+            // MARK: Section 2 · 实时语音转写（ASR）
+            Section("2 · 实时语音转写（ASR）") {
                 Toggle("录音时自动转写", isOn: $models.asrEnabled)
+
                 if models.asrEnabled {
-                    TextField("ASR 模型", text: $models.asrModel, prompt: Text("mimo-v2.5-asr"))
+                    Picker("传输模式", selection: $models.asrTransportMode) {
+                        ForEach(ASRTransportMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+
+                    Picker("云端 ASR 服务商", selection: $models.asrProvider) {
+                        ForEach(ASRProviderOption.allCases) { provider in
+                            Text(provider.title).tag(provider)
+                        }
+                    }
+
+                    if models.asrTransportMode == .webSocket && models.asrProvider != .legacyOpenAIHTTP {
+                        TextField(
+                            "WebSocket URL",
+                            text: $models.asrWebSocketURL,
+                            prompt: Text(models.asrProvider.defaultWebSocketURL.isEmpty ? "wss://..." : models.asrProvider.defaultWebSocketURL)
+                        )
+                        TextField("ASR 模型 / 资源 ID", text: $models.asrModel, prompt: Text("例如 tingwu-realtime / qwen3-asr-flash-realtime"))
+                        TextField("AppKey / AppID（按服务商选填）", text: $models.asrAppKey, prompt: Text("通义听悟 / 豆包 / 腾讯云必填"))
+                        V2SecretFieldRow(
+                            title: "ASR API Key / Token / SecretId",
+                            text: $models.asrApiKey,
+                            slot: .asrWebSocketAPIKey,
+                            models: models
+                        )
+                        V2SecretFieldRow(
+                            title: "ASR Access Secret（签名类服务商选填）",
+                            text: $models.asrAccessSecret,
+                            slot: .asrAccessSecret,
+                            models: models
+                        )
+                        HStack {
+                            Text("停顿断句阈值")
+                            Spacer()
+                            Stepper(
+                                "\(models.asrMaxSentenceSilenceMs) ms",
+                                value: $models.asrMaxSentenceSilenceMs,
+                                in: 300...1_200,
+                                step: 50
+                            )
+                            .labelsHidden()
+                            Text("\(models.asrMaxSentenceSilenceMs) ms")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Toggle("麦克风静音门控（无人讲话不发包，省 ~65% 费用）", isOn: $models.asrMicGateEnabled)
+                    } else {
+                        TextField("HTTP ASR 模型", text: $models.asrModel, prompt: Text("mimo-v2.5-asr"))
+                        HStack {
+                            Text("连续讲话切分上限")
+                            Spacer()
+                            Stepper(
+                                "\(models.maximumChunkDuration, specifier: "%.0f") 秒",
+                                value: $models.maximumChunkDuration,
+                                in: 10...30,
+                                step: 1
+                            )
+                            .labelsHidden()
+                            Text("\(models.maximumChunkDuration, specifier: "%.0f") 秒")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("兼容 HTTP 模式自动复用第 1 节的主 Base URL 与 Token（\(models.detectedASRTransport.title)）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Picker("识别语言", selection: $models.transcriptionLanguage) {
-                        Text("自动识别").tag("auto")
+                        Text("自动识别（中英混合）").tag("auto")
                         Text("中文").tag("zh")
                         Text("英文").tag("en")
                     }
-                    HStack {
-                        Text("连续讲话安全上限")
-                        Spacer()
-                        Stepper(
-                            "\(models.maximumChunkDuration, specifier: "%.0f") 秒",
-                            value: $models.maximumChunkDuration,
-                            in: 10...30,
-                            step: 1
-                        )
-                        .labelsHidden()
-                        Text("\(models.maximumChunkDuration, specifier: "%.0f") 秒")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                }
+            }
+
+            // MARK: Section 3 · 云端声纹识别（跨会议自动认人）
+            Section("3 · 云端声纹识别（跨会议自动认人）") {
+                Toggle("启用云端跨会议声纹识别", isOn: $models.voiceprintEnabled)
+
+                if models.voiceprintEnabled {
+                    Picker("声纹服务商", selection: $models.voiceprintProvider) {
+                        ForEach(VoiceprintProviderOption.allCases) { provider in
+                            Text(provider.title).tag(provider)
+                        }
                     }
-                    Text("约 1.2 秒开始请求预览，连续讲话每约 1.5 秒刷新音频窗口；MiMo 支持时逐步返回文字，停顿约 0.7 秒后整句定稿。实际延迟受网络与模型影响；预览刷新会增加音频调用量。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+
+                    if models.voiceprintProvider != .disabled && models.voiceprintProvider != .speechmaticsNative {
+                        TextField(
+                            "声纹 Endpoint",
+                            text: $models.voiceprintEndpoint,
+                            prompt: Text(models.voiceprintProvider.defaultEndpoint.isEmpty ? "https://..." : models.voiceprintProvider.defaultEndpoint)
+                        )
+                        TextField("声纹分组 GroupId", text: $models.voiceprintGroupId, prompt: Text("minuteflow-colleagues"))
+                        TextField("地域 Region", text: $models.voiceprintRegion, prompt: Text("ap-beijing"))
+                        V2SecretFieldRow(
+                            title: "声纹 SecretId / AccessKeyId",
+                            text: $models.voiceprintSecretId,
+                            slot: .voiceprintSecretId,
+                            models: models
+                        )
+                        V2SecretFieldRow(
+                            title: "声纹 SecretKey / AccessKeySecret",
+                            text: $models.voiceprintSecretKey,
+                            slot: .voiceprintSecretKey,
+                            models: models
+                        )
+                    }
+
+                    if models.voiceprintProvider != .disabled {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("自动认人置信度阈值")
+                                Spacer()
+                                Text("\(models.voiceprintThreshold) 分")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { Double(models.voiceprintThreshold) },
+                                    set: { models.voiceprintThreshold = Int($0.rounded()) }
+                                ),
+                                in: 50...95,
+                                step: 1
+                            )
+                        }
+                        Text("采用“每簇一次”懒匹配策略：仅在每位新说话人首次累计约 3 秒清晰人声时调用云端 1 次，0 本机模型、几乎零费用。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                // Embedded Enrolled Colleagues List
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("已录入同事声纹（\(transcript.enrolledVoiceprints.count) 人）")
+                            .font(.subheadline.weight(.medium))
+                        Spacer()
+                        Button("刷新") {
+                            Task { await transcript.loadEnrolledVoiceprints() }
+                        }
+                        .controlSize(.small)
+                    }
+                    if let voiceprintActionMessage {
+                        Text(voiceprintActionMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if transcript.enrolledVoiceprints.isEmpty {
+                        Text("暂无已录入同事。录音中或结束后点击任意逐字稿的说话人标签即可一键“记住声纹”。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(transcript.enrolledVoiceprints) { vp in
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(vp.role.isEmpty ? vp.displayName : "\(vp.displayName) · \(vp.role)")
+                                        .font(.subheadline)
+                                    Text(vp.provider.displayName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("删除", role: .destructive) {
+                                    Task {
+                                        do {
+                                            try await transcript.deleteEnrolledVoiceprint(vp)
+                                            voiceprintActionMessage = "已删除声纹：\(vp.displayName)"
+                                        } catch {
+                                            voiceprintActionMessage = "删除失败：\(error.localizedDescription)"
+                                        }
+                                    }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
                 }
             }
 
-            Section("会议纪要与命名") {
-                Toggle("启用文本模型", isOn: $models.summaryEnabled)
-                if models.summaryEnabled {
-                    TextField("总结模型", text: $models.summaryModel, prompt: Text("填写当前套餐支持的文本模型"))
-
-
-                    Toggle("自动生成会中与会后纪要", isOn: $models.automaticSummary)
-                    Toggle("根据内容自动命名", isOn: $models.automaticMeetingTitle)
-                    Text("纪要与命名使用已配置的文本模型；会中纪要只发送已定稿的文字，不发送音频。手工命名不会被替换。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("连接测试") {
-                DiagnosticRow(title: "配置", state: aiDiagnostics.configurationState)
+            // MARK: Connection Diagnostics
+            Section("连接测试与凭据保存") {
+                DiagnosticRow(title: "主连接配置", state: aiDiagnostics.configurationState)
                 DiagnosticRow(title: "语音识别", state: aiDiagnostics.asrState)
                 DiagnosticRow(title: "文本模型", state: aiDiagnostics.summaryState)
 
                 HStack {
                     Button {
+                        models.saveAllPendingV2Credentials()
+                        syncCopilotSettings()
                         Task {
                             await aiDiagnostics.testAll(settings: models)
-                            if case .success = aiDiagnostics.asrState {
-                                coordinator.activateCurrentASRConfiguration()
-                            }
                         }
                     } label: {
                         if aiDiagnostics.isRunning {
                             ProgressView().controlSize(.small)
                         } else {
-                            Label("测试当前配置", systemImage: "bolt.horizontal.circle")
+                            Label("保存并测试当前配置", systemImage: "bolt.horizontal.circle")
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(aiDiagnostics.isRunning)
+
                     Spacer()
                     if let date = aiDiagnostics.lastTestDate {
                         Text("最近测试：\(date.formatted(date: .omitted, time: .standard))")
@@ -229,78 +416,154 @@ struct SettingsView: View {
                     }
                 }
             }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            Task { await transcript.loadEnrolledVoiceprints() }
+        }
+    }
 
-            Section {
-                DisclosureGroup("高级信息") {
-                    LabeledContent("ASR 请求地址") {
-                        Text(models.resolvedASREndpoint?.absoluteString ?? "配置无效")
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
-                    }
-                    LabeledContent("总结请求地址") {
-                        Text(models.resolvedSummaryEndpoint?.absoluteString ?? "配置无效")
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
+    private func syncCopilotSettings() {
+        Task { await coordinator.copilot.applySettings(models) }
+    }
+
+    private func pickCopilotBriefFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = "添加到副驾驶知识库"
+        var types: [UTType] = [.plainText]
+        if let md = UTType(filenameExtension: "md") {
+            types.append(md)
+        }
+        panel.allowedContentTypes = types
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            let path = url.path
+            if !models.copilotBriefPaths.contains(path) {
+                models.copilotBriefPaths.append(path)
+            }
+        }
+        syncCopilotSettings()
+    }
+}
+
+private struct V2SecretFieldRow: View {
+    let title: String
+    @Binding var text: String
+    let slot: V2CredentialSlot
+    @ObservedObject var models: ModelSettingsStore
+    var onChanged: (() -> Void)? = nil
+
+    var body: some View {
+        let hasSaved = !models.activeSecret(for: slot).isEmpty
+        let state = models.v2CredentialStates[slot] ?? .missing
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                SecureField(
+                    title,
+                    text: $text,
+                    prompt: Text(hasSaved ? "已加密保存（留空保持不变）" : "填写凭据")
+                )
+                Button("保存") {
+                    models.saveV2Credential(slot)
+                    onChanged?()
+                }
+                .disabled(text.isEmpty)
+                if hasSaved {
+                    Button("清除", role: .destructive) {
+                        models.clearV2Credential(slot)
+                        onChanged?()
                     }
                 }
-                Text("Base URL 和 Token 只填写一次。MiMo Token Plan 会自动使用 /chat/completions 和 input_audio 协议。")
+            }
+            if state != .missing {
+                CredentialPersistenceRow(state: state)
+            }
+        }
+    }
+}
+
+// MARK: - Tab 2: Recording & Privacy
+
+private struct RecordingAndPrivacyTab: View {
+    @Bindable var recorder: RecorderStore
+    @ObservedObject var models: ModelSettingsStore
+
+    var body: some View {
+        Form {
+            Section("默认录音") {
+                Picker("声音来源", selection: $recorder.sourceSelection) {
+                    ForEach(AudioSourceSelection.allCases) { source in
+                        Text(source.title).tag(source)
+                    }
+                }
+                LabeledContent("录音归档格式", value: "精简双声道 AAC · 24 kHz 48 kbps（~22 MB/小时）")
+                LabeledContent("默认麦克风", value: recorder.microphoneName)
+            }
+
+            Section("防忘关保护") {
+                Picker("连续无有效声音时自动暂停", selection: $recorder.silencePauseMinutes) {
+                    Text("30 分钟（推荐）").tag(30)
+                    Text("60 分钟").tag(60)
+                    Text("关闭").tag(0)
+                }
+            }
+
+            Section("音频保留") {
+                Toggle("保存会议音频文件", isOn: $recorder.saveMeetingAudio)
+                    .disabled(recorder.isActive)
+                Text("关闭后不写录音文件（零磁盘占用），仅实时流式发送至云端 ASR 并将文字保存至本机 SQLite 与 Markdown。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("数据流向与隐私") {
+                LabeledContent("会议音频", value: recorder.saveMeetingAudio ? "仅保存在本机（不上传归档）" : "不落盘")
+                LabeledContent("实时语音流", value: models.asrEnabled ? "加密传输至 \(models.serviceDisplayName)" : "关闭")
+                LabeledContent("实时副驾驶", value: models.copilotEnabled ? "仅发送近期对话文本至 \(models.effectiveCopilotModel.isEmpty ? "未配置" : models.effectiveCopilotModel)" : "关闭")
+                LabeledContent("凭据保护", value: "本机 AES-GCM 加密文件（0600），不进会议目录或同步队列")
             }
         }
         .formStyle(.grouped)
     }
+}
 
-    private var diagnosticsSettings: some View {
+// MARK: - Tab 4: Diagnostics & Permissions
+
+private struct DiagnosticsTab: View {
+    let recorder: RecorderStore
+    @ObservedObject var recordingDiagnostics: RecordingDiagnosticsService
+
+    var body: some View {
         Form {
             Section("权限状态") {
-                LabeledContent("当前运行的应用") {
-                    Text(Bundle.main.bundleURL.lastPathComponent)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                }
-                LabeledContent("安装位置") {
-                    Text(Bundle.main.bundleURL.path == "/Applications/MinuteFlow.app"
-                         ? "正确：/Applications/MinuteFlow.app"
-                         : "请将本版本固定放到 /Applications/MinuteFlow.app")
-                        .font(.caption)
-                        .foregroundStyle(Bundle.main.bundleURL.path == "/Applications/MinuteFlow.app" ? .green : .orange)
-                        .textSelection(.enabled)
-                }
                 LabeledContent("版本与标识") {
-                    Text("\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版") · com.minuteflow.app")
+                    Text("\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0-dev") · com.minuteflow.app")
                         .font(.caption.monospaced())
-                        .textSelection(.enabled)
                 }
                 PermissionRow(
                     title: "麦克风",
-                    detail: "用于记录你的发言",
-                    state: coordinator.microphonePermission,
-                    request: { Task { await coordinator.requestPermission(.microphone) } },
-                    openSettings: { coordinator.openPermissionSettings(.microphone) }
+                    detail: "用于记录你的发言并自动触发副驾驶锁卡",
+                    state: recorder.microphonePermission,
+                    request: { Task { await recorder.requestPermission(.microphone) } },
+                    openSettings: { recorder.openPermissionSettings(.microphone) }
                 )
                 PermissionRow(
-                    title: "屏幕与系统音频",
-                    detail: "只捕获系统声音；打开系统开关后必须完全退出并重新打开本应用",
-                    state: coordinator.systemAudioPermission,
-                    request: { Task { await coordinator.requestPermission(.systemAudio) } },
-                    openSettings: { coordinator.openPermissionSettings(.systemAudio) }
+                    title: "系统音频捕获",
+                    detail: "优先使用 Core Audio Process Tap（低功耗），兼容 ScreenCaptureKit",
+                    state: recorder.systemAudioPermission,
+                    request: { Task { await recorder.requestPermission(.systemAudio) } },
+                    openSettings: { recorder.openPermissionSettings(.systemAudio) }
                 )
                 HStack {
-                    Button("主动验证权限") {
-                        Task { await coordinator.verifyPermissionStates() }
-                    }
+                    Button("主动验证权限") { Task { await recorder.verifyPermissionStates() } }
                     Button("完全退出 MinuteFlow") { NSApplication.shared.terminate(nil) }
                 }
-                Text("打开设置窗口不会申请权限。只有开始系统声录音、运行五秒自检或点击“主动验证权限”时，macOS 才可能显示授权提示。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section("五秒录音自检") {
-                Text("测试期间请播放一段电脑声音，同时对着麦克风说话。测试文件只保存在临时目录。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 DiagnosticRow(title: "系统声音", state: recordingDiagnostics.systemState)
                 DiagnosticRow(title: "麦克风", state: recordingDiagnostics.microphoneState)
 
@@ -308,7 +571,7 @@ struct SettingsView: View {
                     Button {
                         Task {
                             await recordingDiagnostics.run()
-                            await coordinator.verifyPermissionStates()
+                            await recorder.verifyPermissionStates()
                         }
                     } label: {
                         if recordingDiagnostics.isRunning {
@@ -318,7 +581,7 @@ struct SettingsView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(recordingDiagnostics.isRunning || coordinator.status.isActive)
+                    .disabled(recordingDiagnostics.isRunning || recorder.isActive)
 
                     if recordingDiagnostics.lastSystemURL != nil {
                         Button("播放系统声") { recordingDiagnostics.playSystemSample() }
@@ -331,26 +594,34 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
     }
+}
 
-    private var privacySettings: some View {
-        Form {
-            Section("数据流向") {
-                LabeledContent("新会议音频", value: coordinator.saveMeetingAudio ? "在本机保留" : "处理期间缓存，成功后清除")
-                LabeledContent("会议文字同步", value: "按“同步到 Mini”设置发送；不发送音频")
-                LabeledContent("语音片段") {
-                    Text(models.asrEnabled ? "发送到 \(models.serviceDisplayName)" : "不发送")
+// MARK: - Historical Sync Sheet & Reusable Rows
+
+private struct HistoricalSyncPreviewSheet: View {
+    @Bindable var library: SessionLibraryStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("补同步会议文字预览").font(.title2)
+            Text("以下 \(library.historicalSyncPreview.count) 场有已保存逐字稿。只传文字和必要元数据，不发送音频或凭据。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            List(library.historicalSyncPreview) { session in
+                VStack(alignment: .leading) {
+                    Text(session.title)
+                    Text(session.startTime.formatted()).font(.caption).foregroundStyle(.secondary)
                 }
-                LabeledContent("逐字稿") {
-                    Text(models.summaryEnabled ? "仅总结时发送到 \(models.serviceDisplayName)" : "不发送")
-                }
-                LabeledContent("会议位置", value: coordinator.recordMeetingLocation ? "仅保存在本机会议记录" : "不记录")
             }
-            Section {
-                Label("Token 使用本机私有加密文件保存，不访问系统钥匙串，不写入会议文件或同步内容。", systemImage: "key.fill")
-                    .foregroundStyle(.secondary)
+            HStack {
+                Button("取消", role: .cancel) { library.historicalSyncPreviewPresented = false }
+                Spacer()
+                Button("确认补同步以上会议") { library.confirmHistoricalTextSync() }
+                    .disabled(library.historicalSyncPreview.isEmpty || !DependencyContainer.shared.miniPush.configuration.enabled)
             }
         }
-        .formStyle(.grouped)
+        .padding(20)
+        .frame(width: 600, height: 420)
     }
 }
 
@@ -377,8 +648,7 @@ private struct CredentialPersistenceRow: View {
     private var color: Color {
         switch state {
         case .missing: .secondary
-        case .unsaved: .orange
-        case .fallbackAvailable: .orange
+        case .unsaved, .fallbackAvailable: .orange
         case .savedToKeychain, .savedToProtectedFile: .green
         case .failure: .red
         }
